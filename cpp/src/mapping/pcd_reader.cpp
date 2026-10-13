@@ -109,6 +109,11 @@ void PCDReader::read_header() {
     if (fields_.size() != sizes_.size() || fields_.size() != types_.size() || fields_.size() != counts_.size()) {
         throw std::runtime_error("pcd header malformed");
     }
+    for (const int index : {x_idx, y_idx, z_idx}) {
+        if (types_[index] != "F" || (sizes_[index] != 4 && sizes_[index] != 8) || counts_[index] != 1) {
+            throw std::runtime_error("pcd xyz fields must be float32 or float64 scalars");
+        }
+    }
 
     int offset = 0;
     for (std::size_t i = 0; i < fields_.size(); ++i) {
@@ -122,6 +127,9 @@ void PCDReader::read_header() {
         offset += spec.size * spec.count;
     }
     point_step_ = offset;
+    if (point_step_ <= 0 || point_step_ > 65536) {
+        throw std::runtime_error("pcd point step is invalid");
+    }
     header_ready_ = true;
 }
 
@@ -146,6 +154,17 @@ void PCDReader::for_each_xyz(const std::function<void(float, float, float)>& vis
     const int x_offset = x_it->second;
     const int y_offset = y_it->second;
     const int z_offset = z_it->second;
+    const int x_idx = field_index("x"), y_idx = field_index("y"), z_idx = field_index("z");
+    const auto read_value = [&](const char* bytes, int index, int offset) {
+        if (sizes_[index] == 8) {
+            double value = 0;
+            std::memcpy(&value, bytes + offset, sizeof(value));
+            return static_cast<float>(value);
+        }
+        float value = 0;
+        std::memcpy(&value, bytes + offset, sizeof(value));
+        return value;
+    };
 
     if (data_type_ == "binary") {
         const std::size_t chunk_points = 32768;
@@ -170,9 +189,9 @@ void PCDReader::for_each_xyz(const std::function<void(float, float, float)>& vis
                 float x = 0.0F;
                 float y = 0.0F;
                 float z = 0.0F;
-                std::memcpy(&x, data.data() + static_cast<std::ptrdiff_t>(start) + x_offset, sizeof(float));
-                std::memcpy(&y, data.data() + static_cast<std::ptrdiff_t>(start) + y_offset, sizeof(float));
-                std::memcpy(&z, data.data() + static_cast<std::ptrdiff_t>(start) + z_offset, sizeof(float));
+                x = read_value(data.data() + static_cast<std::ptrdiff_t>(start), x_idx, x_offset);
+                y = read_value(data.data() + static_cast<std::ptrdiff_t>(start), y_idx, y_offset);
+                z = read_value(data.data() + static_cast<std::ptrdiff_t>(start), z_idx, z_offset);
                 visitor(x, y, z);
             }
 

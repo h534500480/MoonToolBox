@@ -2,6 +2,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import * as THREE from "three";
+import { createMappingLayer } from "../lib/scene/mappingLayer";
+import { createRasterLayer } from "../lib/scene/rasterLayer";
+import type { RasterVisualState } from "../lib/mapping/rasterMap";
+import type { MappingVisual } from "../lib/mapping/model";
+import type { FilterSpec } from "../lib/mapping/model";
+import { decodeCloud } from "../lib/mapping/cloud";
 import { createPlatformArena } from "../lib/scene/platformArena";
 import { platformState } from "../platform/ui";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -44,6 +50,10 @@ interface OfflineMapVisualSettings {
 }
 
 interface NavViewerExpose extends TaskScene {
+  completeMappingCrop: () => void;
+  undoMappingCropVertex: () => void;
+  snapAxisView: (axis: 'x' | 'y' | 'z', sign: number) => void;
+  rotateAxisView: (dx: number, dy: number) => void;
   focusOnNdtPose: () => { ok: boolean; message: string };
   attachOfflineMapPointCloud: (payload: OfflineMapPointCloudPayload) => {
     ok: boolean;
@@ -71,8 +81,11 @@ const props = defineProps<{
   provider: string;
   url: string;
   timeoutMs: number;
+  connectionRequested?: boolean;
   fixedFrame: string;
   robotPoseFrame?: string;
+  mapTopic?: string;
+  mapTopicType?: string;
   displays: NavViewerDisplay[];
   interactionMode?: "none" | "initialpose" | "navgoal" | "waypoint";
   taskPoints?: TaskPoint[];
@@ -82,6 +95,11 @@ const props = defineProps<{
   initialPoseGroundNormalRadiusM?: number;
   initialPoseGroundMaxSlopeDeg?: number;
   offlineClipPanelOpen?: boolean;
+  mappingVisual?: MappingVisual | null;
+  rasterVisual?: RasterVisualState | null;
+  mappingFocusToken?: number;
+  mappingCropActive?: boolean;
+  mappingCropInside?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -89,6 +107,12 @@ const emit = defineEmits<{
   taskPosePlaced: [pose: TaskPose];
   taskPointSelect: [point: TaskPoint];
   taskRouteInsert: [insertion: TaskRouteInsertion];
+  mappingCrop: [spec: FilterSpec];
+  mappingCropVertices: [count: number];
+  rasterPaint: [x: number, y: number];
+  rasterStrokeEnd: [];
+  viewOrientation: [quaternion: [number, number, number, number]];
+  mappingCamera: [position: [number, number, number], distance: number];
   interactionComplete: [
     payload: {
       mode: "initialpose" | "navgoal";
@@ -235,6 +259,8 @@ let arena: ReturnType<typeof createPlatformArena> | null = null;
 let lastFrameTime = performance.now();
 let lastRobotPose: THREE.Matrix4 | null = null;
 let hasConnected = false;
+let viewerDisposed = false;
+let connectionGeneration = 0;
 let previousDemo = true;
 let renderer: THREE.WebGLRenderer | null = null;
 let scene: THREE.Scene | null = null;
@@ -244,6 +270,8 @@ let transformControls: CombinedPoseControls | null = null;
 let transformControlsHelper: THREE.Object3D | null = null;
 let animationFrame = 0;
 let rosAdapter: ReturnType<typeof createSharedRosLiveAdapter> | null = null;
+let unsubscribeMapCenter: (() => void) | null = null;
+let configuredMapCenter: THREE.Vector3 | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let reconnectTimer: number | undefined;
 let lastViewportWidth = 0;
@@ -256,6 +284,107 @@ let interactionPreviewGroup: THREE.Group | null = null;
 let initialPoseCandidateGroup: THREE.Group | null = null;
 let initialPosePointCloud: THREE.Points | null = null;
 let offlineMapGroup: THREE.Group | null = null;
+let mappingLayer: ReturnType<typeof createMappingLayer> | null = null;
+let rasterLayer: ReturnType<typeof createRasterLayer> | null = null;
+const rasterPainting = computed(() => Boolean(props.rasterVisual?.document && props.rasterVisual.editing));
+let rasterPointerId: number | null = null;
+const rasterRaycaster = new THREE.Raycaster();
+const cropVertices = ref<[number, number][]>([]);
+const cropCursor = ref<[number, number] | null>(null);
+const cropOverlay = ref<HTMLElement>();
+const cropPolyline = computed(() => [...cropVertices.value, ...(cropCursor.value && cropVertices.value.length ? [cropCursor.value] : [])]
+  .map(([x, y]) => `${x},${y}`).join(" "));
+const cropPolygon = computed(() => cropVertices.value.map(([x, y]) => `${x},${y}`).join(" "));
+function cropPosition(event: MouseEvent): [number, number] {
+  const rect = cropOverlay.value!.getBoundingClientRect();
+  return [Math.max(0, Math.min(100, 100 * (event.clientX - rect.left) / rect.width)),
+    Math.max(0, Math.min(100, 100 * (event.clientY - rect.top) / rect.height))];
+}
+function addCropVertex(event: MouseEvent) {
+  if (!cropOverlay.value) return;
+  const point = cropPosition(event);
+  const first = cropVertices.value[0];
+  const rect = cropOverlay.value.getBoundingClientRect();
+  if (first && cropVertices.value.length >= 3 &&
+    Math.hypot((point[0] - first[0]) * rect.width / 100, (point[1] - first[1]) * rect.height / 100) < 14) {
+    completeMappingCrop();
+    return;
+  }
+  cropVertices.value.push(point);
+  emit("mappingCropVertices", cropVertices.value.length);
+}
+function undoMappingCropVertex() {
+  cropVertices.value.pop();
+  emit("mappingCropVertices", cropVertices.value.length);
+}
+/** 闭合屏幕多边形并固定当前相机矩阵；后台据此投影世界点，镜头后方不会误选。 */
+function completeMappingCrop() {
+  if (cropVertices.value.length < 3 || !camera) return;
+  const polygon = cropVertices.value.map(([x, y]) => [x / 50 - 1, 1 - y / 50]);
+  const area = polygon.reduce((sum, p, i) => {
+    const next = polygon[(i + 1) % polygon.length];
+    return sum + p[0] * next[1] - next[0] * p[1];
+  }, 0);
+  if (Math.abs(area) < 1e-6) return;
+  camera.updateMatrixWorld();
+  const matrix = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  emit("mappingCrop", { kind: "screenPolygon", polygon, matrix: matrix.toArray(), inside: props.mappingCropInside !== false });
+}
+watch(() => props.mappingCropActive, active => {
+  if (active) return;
+  cropVertices.value = [];
+  cropCursor.value = null;
+  emit("mappingCropVertices", 0);
+});
+/** 只按建图点云包围盒取景，避免未知栅格范围把镜头拉得过远。 */
+watch(() => props.mappingFocusToken, () => {
+  const snapshot = props.mappingVisual?.snapshot;
+  const points = snapshot?.points;
+  if (!camera || !controls || !points?.length) return;
+  const bounds = snapshot?.bounds;
+  const box = bounds && bounds.every(Number.isFinite)
+    ? new THREE.Box3(new THREE.Vector3(bounds[0], bounds[1], bounds[2]), new THREE.Vector3(bounds[3], bounds[4], bounds[5]))
+    : new THREE.Box3().setFromArray(points);
+  const center = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(1, box.getSize(new THREE.Vector3()).length() / 2);
+  const halfFov = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.min(1, camera.aspect));
+  const distance = radius / Math.sin(halfFov) * 1.3;
+  controls.target.copy(center);
+  camera.position.copy(center).add(new THREE.Vector3(-1, -1, 1.4).normalize().multiplyScalar(distance));
+  camera.far = Math.max(camera.far, distance + radius * 4);
+  camera.updateProjectionMatrix();
+  controls.update();
+});
+watch(() => props.mappingVisual, value => {
+  mappingLayer?.update(value);
+  if (offlineMapGroup) offlineMapGroup.visible = !value;
+});
+let focusedRasterDocument: RasterVisualState['document'] = null;
+watch(() => props.rasterVisual, state => {
+  rasterLayer?.update(state);
+  if (controls) controls.enabled = !rasterPainting.value;
+  if (state?.document && focusedRasterDocument !== state.document) {
+    focusedRasterDocument = state.document;
+    const center = rasterLayer?.center();
+    if (center && camera && controls) {
+      const span = Math.max(state.document.width, state.document.height) * state.document.metadata.resolution;
+      const distance = Math.max(8, span * 1.6);
+      controls.target.copy(center);
+      camera.position.copy(center).add(new THREE.Vector3(-1, -1, 1.35).normalize().multiplyScalar(distance));
+      camera.far = Math.max(camera.far, distance + span * 3);
+      camera.updateProjectionMatrix();
+      controls.update();
+    }
+  }
+  if (!state?.document) focusedRasterDocument = null;
+}, { deep: false });
+watch(rasterPainting, active => {
+  if (controls) controls.enabled = !active;
+  if (!active && rasterPointerId !== null) {
+    rasterPointerId = null;
+    emit('rasterStrokeEnd');
+  }
+});
 let offlineMapPoints: THREE.Points | null = null;
 let offlineMapVoxelMesh: THREE.InstancedMesh | null = null;
 let offlineVoxelRender: ReturnType<typeof createOfflineVoxelRender> | null =
@@ -391,6 +520,10 @@ function initializeScene() {
   }
 
   scene = new THREE.Scene();
+  mappingLayer = createMappingLayer(scene);
+  mappingLayer.update(props.mappingVisual);
+  rasterLayer = createRasterLayer(scene);
+  rasterLayer.update(props.rasterVisual);
   scene.background = new THREE.Color("#e8e4da");
   scene.up.set(0, 0, 1);
   scene.fog = new THREE.Fog("#e8e4da", 34, 80);
@@ -423,12 +556,18 @@ function initializeScene() {
 
   controls = new OrbitControls(camera, renderer.domElement);
   controls.enableDamping = true;
+  controls.enabled = !rasterPainting.value;
   controls.target.set(0, 0, 0.25);
   controls.dampingFactor = 0.08;
   controls.rotateSpeed = 0.55;
   controls.screenSpacePanning = false;
   controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
   controls.mouseButtons.RIGHT = THREE.MOUSE.PAN;
+  controls.addEventListener("change", () => {
+    emit("viewOrientation", [camera!.quaternion.x, camera!.quaternion.y, camera!.quaternion.z, camera!.quaternion.w]);
+    if (props.mappingVisual) emit("mappingCamera", [camera!.position.x, camera!.position.y, camera!.position.z], camera!.position.distanceTo(controls!.target));
+  });
+  emit("viewOrientation", [camera.quaternion.x, camera.quaternion.y, camera.quaternion.z, camera.quaternion.w]);
 
   transformControls = new CombinedPoseControls(
     camera,
@@ -485,8 +624,8 @@ function animate() {
   lastFrameTime = now;
   const connected = connectionLabel.value === "已连接";
   if (connected) hasConnected = true;
-  const demo = !hasConnected && !hasOfflineMapRaycastCache();
-  const anchoringOfflineScene = now < offlineSceneAnchorUntilMs;
+  const demo = !props.connectionRequested && !props.mappingVisual && !hasConnected && !hasOfflineMapRaycastCache();
+  const anchoringOfflineScene = !props.mappingVisual && now < offlineSceneAnchorUntilMs;
   const keepDemoControls = demo || anchoringOfflineScene;
   platformState.demo = keepDemoControls;
   platformState.connected = connected;
@@ -504,6 +643,7 @@ function animate() {
   const offlineFallbackPose =
     !connected && hasOfflineMapRaycastCache() ? new THREE.Matrix4() : null;
   arena?.update(dt, demo, connected, lastRobotPose ?? offlineFallbackPose);
+  if (props.mappingVisual && arena) arena.robotBasis.visible = false;
   arena?.setDemoOpacity(
     demo ? 1 : anchoringOfflineScene ? 1 - offlineSceneAnchorProgress(now) : 0,
   );
@@ -511,8 +651,8 @@ function animate() {
   controls!.enablePan = !keepDemoControls;
   controls!.minDistance = keepDemoControls ? 5 : 0.1;
   controls!.maxDistance = keepDemoControls ? 17 : 10000;
-  controls!.minPolarAngle = keepDemoControls ? 0.5 : 0.01;
-  controls!.maxPolarAngle = keepDemoControls ? 1.12 : Math.PI - 0.01;
+  controls!.minPolarAngle = 0.001;
+  controls!.maxPolarAngle = Math.PI - 0.001;
   if (keepDemoControls !== previousDemo) {
     scene.fog = keepDemoControls ? new THREE.Fog("#e8e4da", 34, 80) : null;
     previousDemo = keepDemoControls;
@@ -724,6 +864,10 @@ function teardownRenderer() {
     }
   }
   renderer = null;
+  mappingLayer?.dispose();
+  mappingLayer = null;
+  rasterLayer?.dispose();
+  rasterLayer = null;
   scene = null;
   camera = null;
   webglContextLost = false;
@@ -3511,6 +3655,7 @@ let pendingTaskPick: {
   end: MouseEvent;
 } | null = null;
 async function handlePointerDown(event: MouseEvent) {
+  if (rasterPainting.value) return;
   if (!(event instanceof PointerEvent) && performance.now() - lastTouchAt < 800)
     return;
   pendingRouteClick = null;
@@ -3590,6 +3735,7 @@ async function handlePointerDown(event: MouseEvent) {
 }
 
 function handlePointerMove(event: MouseEvent) {
+  if (rasterPainting.value) return;
   if (
     pendingRouteClick &&
     Math.hypot(
@@ -3680,6 +3826,7 @@ function finishInteraction(emitResult: boolean) {
 }
 
 function handlePointerUp(event: MouseEvent) {
+  if (rasterPainting.value) return;
   if (!(event instanceof PointerEvent) && performance.now() - lastTouchAt < 800)
     return;
   if (pendingRouteClick) {
@@ -3717,8 +3864,41 @@ function handlePointerLeave() {
 let lastTouchAt = -Infinity;
 const sceneTouchPointers = new Set<number>();
 let sceneTouchTap: { start: PointerEvent; moved: boolean } | null = null;
+/** 绘制时独占左键/单指输入；命中 UV 还原 PGM 顶行在上的像素行序。 */
+function rasterCellAt(event: PointerEvent): [number, number] | null {
+  if (!camera || !renderer || !rasterLayer) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  rasterRaycaster.setFromCamera(new THREE.Vector2(
+    (event.clientX - rect.left) / rect.width * 2 - 1,
+    -(event.clientY - rect.top) / rect.height * 2 + 1,
+  ), camera);
+  return rasterLayer.cellFromRay(rasterRaycaster);
+}
+function rasterPointerDown(event: PointerEvent) {
+  if (!rasterPainting.value || rasterPointerId !== null || event.button !== 0) return;
+  const cell = rasterCellAt(event);
+  if (!cell) return;
+  rasterPointerId = event.pointerId;
+  renderer?.domElement.setPointerCapture(event.pointerId);
+  emit('rasterPaint', cell[0], cell[1]);
+  event.preventDefault();
+}
+function rasterPointerMove(event: PointerEvent) {
+  if (rasterPointerId !== event.pointerId) return;
+  const cell = rasterCellAt(event);
+  if (cell) emit('rasterPaint', cell[0], cell[1]);
+  event.preventDefault();
+}
+function rasterPointerUp(event: PointerEvent) {
+  if (rasterPointerId !== event.pointerId) return;
+  rasterPointerId = null;
+  emit('rasterStrokeEnd');
+  if (renderer?.domElement.hasPointerCapture(event.pointerId)) renderer.domElement.releasePointerCapture(event.pointerId);
+  event.preventDefault();
+}
 /** 触屏轻点选点，拖动与双指手势留给相机；方向通过选中点的旋转控件调整。 */
 function sceneTouchDown(event: PointerEvent) {
+  if (rasterPainting.value) return;
   if (!["touch", "pen"].includes(event.pointerType)) return;
   lastTouchAt = performance.now();
   sceneTouchPointers.add(event.pointerId);
@@ -3726,6 +3906,7 @@ function sceneTouchDown(event: PointerEvent) {
     sceneTouchPointers.size === 1 ? { start: event, moved: false } : null;
 }
 function sceneTouchMove(event: PointerEvent) {
+  if (rasterPainting.value) return;
   if (!["touch", "pen"].includes(event.pointerType)) return;
   lastTouchAt = performance.now();
   if (
@@ -3738,6 +3919,7 @@ function sceneTouchMove(event: PointerEvent) {
     sceneTouchTap.moved = true;
 }
 function sceneTouchUp(event: PointerEvent) {
+  if (rasterPainting.value) return;
   if (!["touch", "pen"].includes(event.pointerType)) return;
   lastTouchAt = performance.now();
   sceneTouchPointers.delete(event.pointerId);
@@ -4022,6 +4204,98 @@ function focusOnNdtPose() {
     };
   }
   return focusCameraOnAnchor(anchor);
+}
+
+/** 视图坐标轴围绕当前焦点调整相机方向。 */
+function snapAxisView(axis: 'x' | 'y' | 'z', sign: number) {
+  if (!camera || !controls) return;
+  const distance = Math.max(2, camera.position.distanceTo(controls.target));
+  const direction = new THREE.Vector3(axis === 'x' ? sign : 0, axis === 'y' ? sign : 0, axis === 'z' ? sign : 0);
+  camera.up.set(0, axis === 'z' ? 1 : 0, axis === 'z' ? 0 : 1);
+  camera.position.copy(controls.target).add(direction.multiplyScalar(distance));
+  camera.lookAt(controls.target);
+  controls.update();
+}
+function rotateAxisView(dx: number, dy: number) {
+  if (!camera || !controls) return;
+  const offset = camera.position.clone().sub(controls.target);
+  if (offset.lengthSq() < 1e-8) return;
+  // 旋转相机位置与上方向，拖过极点时继续运动，而不是卡在固定俯仰角。
+  const yaw = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), -dx * .012);
+  offset.applyQuaternion(yaw);
+  camera.up.applyQuaternion(yaw);
+  const right = new THREE.Vector3().crossVectors(camera.up, offset).normalize();
+  if (right.lengthSq() < 1e-8) return;
+  const pitch = new THREE.Quaternion().setFromAxisAngle(right, dy * .012);
+  offset.applyQuaternion(pitch);
+  camera.up.applyQuaternion(pitch).normalize();
+  camera.position.copy(controls.target).add(offset);
+  camera.lookAt(controls.target);
+  controls.update();
+}
+
+/** 仅接收配置地图的中心信息，用于未载入离线地图时的视角重置。 */
+function ensureMapCenterSubscription() {
+  unsubscribeMapCenter?.();
+  unsubscribeMapCenter = null;
+  configuredMapCenter = null;
+  const topic = props.mapTopic, type = props.mapTopicType || '';
+  if (props.mappingVisual || !rosAdapter || !canConsumeTopicData.value || !topic || !/PointCloud2|OccupancyGrid/.test(type)) return;
+  unsubscribeMapCenter = rosAdapter.subscribe(topic, type, (message) => {
+    try {
+      let center: THREE.Vector3;
+      if (/OccupancyGrid/.test(type)) {
+        const info = message.info, origin = info?.origin;
+        const width = Number(info?.width) * Number(info?.resolution), height = Number(info?.height) * Number(info?.resolution);
+        if (![width, height].every(Number.isFinite) || width <= 0 || height <= 0) return;
+        center = new THREE.Vector3(width / 2, height / 2, 0).applyQuaternion(new THREE.Quaternion(
+          Number(origin?.orientation?.x ?? 0), Number(origin?.orientation?.y ?? 0),
+          Number(origin?.orientation?.z ?? 0), Number(origin?.orientation?.w ?? 1)))
+          .add(new THREE.Vector3(Number(origin?.position?.x ?? 0), Number(origin?.position?.y ?? 0), Number(origin?.position?.z ?? 0)));
+      } else {
+        const points = decodeCloud(message);
+        if (!points.length) return;
+        center = new THREE.Box3().setFromArray(points).getCenter(new THREE.Vector3());
+      }
+      const frame = normalizeFrameId(message.header?.frame_id || '');
+      if (frame && frame !== currentFixedFrame()) {
+        const transform = resolveFrameTransformToFixed(frame, null);
+        if (!transform) return;
+        center.applyMatrix4(transform);
+      }
+      configuredMapCenter = center;
+    } catch { configuredMapCenter = null; }
+  }, { throttleRateMs: 1000, queueLength: 1 });
+}
+
+/** 焦点来源按优先级注册，未取得数据时依次退回离线地图、配置地图和原点。 */
+function resetMainCamera() {
+  if (!camera || !controls) return;
+  const mappingSources = [
+    () => rasterLayer?.center() || null,
+    () => props.mappingVisual?.pose && !props.mappingVisual.poseStale ? new THREE.Vector3().fromArray(props.mappingVisual.pose.position) : null,
+    () => { const snapshot = props.mappingVisual?.snapshot;
+      if (snapshot?.bounds) return new THREE.Vector3((snapshot.bounds[0] + snapshot.bounds[3]) / 2,
+        (snapshot.bounds[1] + snapshot.bounds[4]) / 2, (snapshot.bounds[2] + snapshot.bounds[5]) / 2);
+      return snapshot?.points.length ? new THREE.Box3().setFromArray(snapshot.points).getCenter(new THREE.Vector3()) : null; },
+    () => new THREE.Vector3(),
+  ];
+  const sources = props.mappingVisual ? mappingSources : [
+    () => { const matrix = connectionLabel.value === '已连接' ? resolveRobotTfPose()?.matrix : null;
+      return matrix ? new THREE.Vector3().setFromMatrixPosition(matrix) : null; },
+    () => offlineMapOriginalBounds ? new THREE.Vector3((offlineMapOriginalBounds.xmin + offlineMapOriginalBounds.xmax) / 2,
+      (offlineMapOriginalBounds.ymin + offlineMapOriginalBounds.ymax) / 2,
+      (offlineMapOriginalBounds.zmin + offlineMapOriginalBounds.zmax) / 2) : null,
+    () => configuredMapCenter?.clone() || null,
+    () => new THREE.Vector3(),
+  ];
+  const target = sources.map(source => source()).find((point): point is THREE.Vector3 => !!point && [point.x, point.y, point.z].every(Number.isFinite))!;
+  const distance = Math.max(8, camera.position.distanceTo(controls.target));
+  controls.target.copy(target);
+  camera.up.set(0, 0, 1);
+  camera.position.copy(target).add(new THREE.Vector3(-1, -1, 1.1).normalize().multiplyScalar(distance));
+  camera.lookAt(target);
+  controls.update();
 }
 
 function applyObstacleZoneStyle(group: THREE.Group, state: ObstacleZoneState) {
@@ -5016,7 +5290,7 @@ function ingestTfMessage(topic: string, message: any) {
 }
 
 function ensureSupportTfSubscriptions() {
-  if (!rosAdapter || !canConsumeTopicData.value) {
+  if (props.mappingVisual || !rosAdapter || !canConsumeTopicData.value) {
     return;
   }
   supportTfTopics.forEach((topic) => {
@@ -5158,16 +5432,20 @@ function buildSharedRosConfig(): RosLiveConfig {
     autoReconnect: true,
     reconnectBaseDelayMs: 3000,
     reconnectMaxDelayMs: 30000,
-    reconnectMaxAttempts: 4,
     sharedKey: `ros-nav-test:${props.provider}:${props.url}:${props.timeoutMs}`,
     adapterName: "ROS 测试工作台共享连接",
   };
 }
 
 async function reconnectAndResubscribe() {
+  if (viewerDisposed) return;
+  const generation = ++connectionGeneration;
   reconnectTimer = undefined;
   unsubscribeMap.forEach((unsubscribe) => unsubscribe());
   unsubscribeMap.clear();
+  unsubscribeMapCenter?.();
+  unsubscribeMapCenter = null;
+  configuredMapCenter = null;
   supportTfUnsubscribeMap.forEach((unsubscribe) => unsubscribe());
   supportTfUnsubscribeMap.clear();
   clearAllTopicVisuals();
@@ -5183,6 +5461,7 @@ async function reconnectAndResubscribe() {
     ...buildSharedRosConfig(),
     adapterName: "三维主视图",
     onStatusChange: (snapshot) => {
+      if (viewerDisposed || generation !== connectionGeneration) return;
       connectionLabel.value = snapshot.connected
         ? "已连接"
         : snapshot.reconnecting
@@ -5192,10 +5471,12 @@ async function reconnectAndResubscribe() {
       updateBaseLinkHud();
       if (snapshot.connected) {
         ensureSupportTfSubscriptions();
+        ensureMapCenterSubscription();
         props.displays.forEach((display) => ensureDisplaySubscription(display));
       }
     },
     onError: (event) => {
+      if (viewerDisposed || generation !== connectionGeneration) return;
       emitRosLog(
         event.recoverable ? "warning" : "error",
         `${event.scope}: ${event.message}${event.detail ? ` (${event.detail})` : ""}`,
@@ -5213,14 +5494,17 @@ async function reconnectAndResubscribe() {
 
   try {
     await rosAdapter.connect();
+    if (viewerDisposed || generation !== connectionGeneration) return;
     const snapshot = rosAdapter.getConnectionSnapshot();
     connectionLabel.value = snapshot.connected ? "已连接" : "未连接";
     sceneStatus.value = snapshot.message;
     updateBaseLinkHud();
     ensureSupportTfSubscriptions();
+    ensureMapCenterSubscription();
     props.displays.forEach((display) => ensureDisplaySubscription(display));
     emitRosLog("info", `三维主视图连接成功: ${snapshot.message}`);
   } catch (error) {
+    if (viewerDisposed || generation !== connectionGeneration) return;
     connectionLabel.value = "连接失败";
     sceneStatus.value = (error as Error).message;
     clearAllTopicVisuals();
@@ -5242,6 +5526,7 @@ watch(
   () => [props.provider, props.url, props.timeoutMs, props.fixedFrame],
   () => scheduleReconnectAndResubscribe(),
 );
+watch(() => !!props.mappingVisual, () => scheduleReconnectAndResubscribe());
 
 watch(
   () => props.robotPoseFrame,
@@ -5304,17 +5589,9 @@ watch(
 
 watch(
   () => platformState.cameraReset,
-  () => {
-    if (!camera || !controls) return;
-    if (platformState.demo) {
-      camera.position.set(-8.2, -8.2, 9);
-      controls.target.set(0, 0, 0.25);
-    } else {
-      focusOnNdtPose();
-    }
-    controls.update();
-  },
+  resetMainCamera,
 );
+watch(() => [props.mapTopic, props.mapTopicType], ensureMapCenterSubscription);
 watch(
   () => props.url,
   (url) => {
@@ -5505,6 +5782,10 @@ function rebuildTaskRoute() {
 watch(() => props.taskPoints, rebuildTaskRoute, { deep: true });
 
 defineExpose<NavViewerExpose>({
+  completeMappingCrop,
+  undoMappingCropVertex,
+  snapAxisView,
+  rotateAxisView,
   getTaskRobotPose,
   editTaskPose,
   focusTaskPose,
@@ -5528,6 +5809,10 @@ onMounted(async () => {
   }
   renderer?.domElement.addEventListener("mousedown", handlePointerDown);
   renderer?.domElement.addEventListener("pointerdown", sceneTouchDown);
+  renderer?.domElement.addEventListener("pointerdown", rasterPointerDown);
+  renderer?.domElement.addEventListener("pointermove", rasterPointerMove);
+  renderer?.domElement.addEventListener("pointerup", rasterPointerUp);
+  renderer?.domElement.addEventListener("pointercancel", rasterPointerUp);
   renderer?.domElement.addEventListener("pointermove", sceneTouchMove);
   renderer?.domElement.addEventListener("pointerup", sceneTouchUp);
   renderer?.domElement.addEventListener("pointercancel", sceneTouchUp);
@@ -5538,6 +5823,8 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  viewerDisposed = true;
+  connectionGeneration++;
   window.cancelAnimationFrame(animationFrame);
   if (reconnectTimer) {
     window.clearTimeout(reconnectTimer);
@@ -5546,6 +5833,10 @@ onBeforeUnmount(() => {
   resizeObserver?.disconnect();
   renderer?.domElement.removeEventListener("mousedown", handlePointerDown);
   renderer?.domElement.removeEventListener("pointerdown", sceneTouchDown);
+  renderer?.domElement.removeEventListener("pointerdown", rasterPointerDown);
+  renderer?.domElement.removeEventListener("pointermove", rasterPointerMove);
+  renderer?.domElement.removeEventListener("pointerup", rasterPointerUp);
+  renderer?.domElement.removeEventListener("pointercancel", rasterPointerUp);
   renderer?.domElement.removeEventListener("pointermove", sceneTouchMove);
   renderer?.domElement.removeEventListener("pointerup", sceneTouchUp);
   renderer?.domElement.removeEventListener("pointercancel", sceneTouchUp);
@@ -5554,6 +5845,7 @@ onBeforeUnmount(() => {
   renderer?.domElement.removeEventListener("mouseleave", handlePointerLeave);
   unsubscribeMap.forEach((unsubscribe) => unsubscribe());
   unsubscribeMap.clear();
+  unsubscribeMapCenter?.();
   supportTfUnsubscribeMap.forEach((unsubscribe) => unsubscribe());
   supportTfUnsubscribeMap.clear();
   rosAdapter?.disconnect();
@@ -5576,6 +5868,16 @@ onBeforeUnmount(() => {
 
     <div class="nav-viewer-stage">
       <div ref="mountRef" class="nav-viewer-canvas-host"></div>
+      <div v-if="mappingCropActive" ref="cropOverlay" class="mapping-scene-crop"
+        aria-label="主视图点云多边形裁剪区域" @click.prevent="addCropVertex"
+        @mousemove="cropCursor = cropPosition($event)" @mouseleave="cropCursor = null">
+        <svg class="mapping-scene-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <polygon v-if="cropVertices.length >= 3" :points="cropPolygon" class="mapping-scene-crop-fill" />
+          <polyline v-if="cropVertices.length" :points="cropPolyline" class="mapping-scene-crop-line" />
+        </svg>
+        <span v-for="([x, y], index) in cropVertices" :key="index" class="mapping-scene-crop-node"
+          :class="{ 'mapping-scene-crop-first': index === 0 }" :style="{ left: `${x}%`, top: `${y}%` }"></span>
+      </div>
       <div
         class="nav-offline-clip-widget"
         :class="{ disabled: !offlineClipPanelVisible }"

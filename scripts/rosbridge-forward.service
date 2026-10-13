@@ -1,0 +1,17 @@
+# 将 Jetson 的 WebSocket 入口转发到 Ubuntu 上唯一的 rosbridge 实例。
+[Unit]
+Description=Forward Jetson 9090 to Ubuntu rosbridge
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=jetson
+Group=jetson
+ExecStart=/usr/bin/ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/home/jetson/.ssh/geneox_unitree_known_hosts -i /home/jetson/.ssh/geneox_unitree_tunnel_ed25519 -L 10.10.15.3:9090:127.0.0.1:9090 unitree@192.168.123.98
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

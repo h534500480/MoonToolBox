@@ -6,6 +6,7 @@ from fastapi.staticfiles import StaticFiles
 import os
 
 from app.api.routes import router
+from app.api.remote_commands import router as remote_command_router
 from app.paths import FRONTEND_DIST, PACKAGED
 
 
@@ -17,9 +18,11 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Mapping-Session", "X-Mapping-Meta", "X-Mapping-Live"],
 )
 
 app.include_router(router, prefix="/api")
+app.include_router(remote_command_router, prefix="/api")
 if PACKAGED:
     from app.desktop_api import router as desktop_router
     app.include_router(desktop_router)

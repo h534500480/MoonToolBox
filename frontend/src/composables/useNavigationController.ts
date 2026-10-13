@@ -1,5 +1,6 @@
 // 功能说明：编排 ROS 接入、地图、定位控制、诊断和录制，供平台页面调用。
 import type { TaskScene } from "../lib/navigationTasks";
+import { readRosConnectionIntent, saveRosConnectionIntent } from "../lib/ros/connectionIntent";
 import {
   computed,
   nextTick,
@@ -77,6 +78,10 @@ interface InitialPoseCandidatePayload {
 type OfflineMapDisplayMode = "voxel" | "pointcloud" | "render";
 
 interface Nav3DViewerComponentExpose extends TaskScene {
+  completeMappingCrop: () => void;
+  undoMappingCropVertex: () => void;
+  snapAxisView: (axis: 'x' | 'y' | 'z', sign: number) => void;
+  rotateAxisView: (dx: number, dy: number) => void;
   focusOnNdtPose: () => { ok: boolean; message: string };
   attachOfflineMapPointCloud: (payload: NavOfflineMapPreviewResponse) => {
     ok: boolean;
@@ -210,7 +215,11 @@ export function useNavigationController(
     (event: "clearLogs"): void;
   },
 ) {
-  const connectionEnabled = ref(false);
+  const connectionEnabled = ref(readRosConnectionIntent());
+  const restoreLocalConfigKey = "ros-platform.ros-nav-restore-local.v1";
+  let controllerDisposed = false;
+  let delayConnectionGeneration = 0;
+  watch(connectionEnabled, saveRosConnectionIntent, { flush: "sync" });
   const formValues = reactive<Record<string, string>>({});
   const tilePreview = ref("");
   function defaultMainDisplayColor(
@@ -1460,6 +1469,7 @@ export function useNavigationController(
     }
   }
   function disconnectNavDelayPanel() {
+    delayConnectionGeneration++;
     navDelayUnsubscribeMap.forEach((unsubscribe) => unsubscribe());
     navDelayUnsubscribeMap.clear();
     navDelayAdapter?.disconnect();
@@ -1473,7 +1483,7 @@ export function useNavigationController(
   }
   async function reconnectNavDelayPanel() {
     disconnectNavDelayPanel();
-    if (!connectionEnabled.value || props.tool.key !== "ros_nav_test") {
+    if (controllerDisposed || !connectionEnabled.value || props.tool.key !== "ros_nav_test") {
       return;
     }
     if (!rosDataSourceConfigLoaded.value) {
@@ -1491,6 +1501,7 @@ export function useNavigationController(
     }
     navDelayMessage.value = "链路延迟窗口连接中...";
     const activeDefinitions = navDelayTopicDefinitions.value;
+    const generation = delayConnectionGeneration;
     if (activeDefinitions.length === 0) {
       navDelayMessage.value = "当前没有配置要监控的话题。";
       return;
@@ -1502,14 +1513,15 @@ export function useNavigationController(
       autoReconnect: true,
       reconnectBaseDelayMs: 3000,
       reconnectMaxDelayMs: 30000,
-      reconnectMaxAttempts: 4,
       sharedKey: buildRosSharedSessionKey(),
       adapterName: "链路延迟窗口",
       onStatusChange: (snapshot) => {
+        if (controllerDisposed || generation !== delayConnectionGeneration) return;
         navDelayMessage.value = snapshot.message;
         refreshRosSharedStats();
       },
       onError: (event) => {
+        if (controllerDisposed || generation !== delayConnectionGeneration) return;
         appendRosRuntimeLog(
           event.recoverable ? "warning" : "error",
           `链路延迟窗口: ${event.scope}: ${event.message}${event.detail ? ` (${event.detail})` : ""}`,
@@ -1517,28 +1529,29 @@ export function useNavigationController(
       },
     });
 
+    // 连接前登记订阅，首次握手失败后自动恢复也能收到延迟数据。
+    const sessionAdapter = navDelayAdapter;
+    const subscribedTopics: string[] = [];
+    const unresolvedTopics: string[] = [];
+    activeDefinitions.forEach((definition) => {
+      if (!definition.resolved || !definition.messageType) {
+        unresolvedTopics.push(definition.topic);
+        return;
+      }
+      const unsubscribe = sessionAdapter.subscribe(
+        definition.topic,
+        definition.messageType,
+        (message) => {
+          handleNavDelayMessage(definition, message);
+        },
+        subscriptionOptionsForNavDelay(definition),
+      );
+      navDelayUnsubscribeMap.set(definition.topic, unsubscribe);
+      subscribedTopics.push(definition.topic);
+    });
     try {
-      await navDelayAdapter.connect();
-      const subscribedTopics: string[] = [];
-      const unresolvedTopics: string[] = [];
-      activeDefinitions.forEach((definition) => {
-        if (!definition.resolved || !definition.messageType) {
-          unresolvedTopics.push(definition.topic);
-          return;
-        }
-        const unsubscribe = navDelayAdapter?.subscribe(
-          definition.topic,
-          definition.messageType,
-          (message) => {
-            handleNavDelayMessage(definition, message);
-          },
-          subscriptionOptionsForNavDelay(definition),
-        );
-        if (unsubscribe) {
-          navDelayUnsubscribeMap.set(definition.topic, unsubscribe);
-          subscribedTopics.push(definition.topic);
-        }
-      });
+      await sessionAdapter.connect();
+      if (controllerDisposed || generation !== delayConnectionGeneration) return;
       if (subscribedTopics.length === 0) {
         navDelayMessage.value =
           "没有可订阅的话题，请先刷新 ROS 话题或检查输入的话题名。";
@@ -1549,6 +1562,7 @@ export function useNavigationController(
       }
       refreshRosSharedStats();
     } catch (error) {
+      if (controllerDisposed || generation !== delayConnectionGeneration) return;
       navDelayMessage.value = `链路延迟窗口连接失败: ${(error as Error).message}`;
     }
   }
@@ -2104,18 +2118,27 @@ export function useNavigationController(
   async function loadRosDataSourceConfigForNav() {
     let shouldApplyDefaultDisplays = true;
     rosDataSourceConfigLoaded.value = false;
+    let departingConfig: RosDataSourceConfig | null = null;
     try {
-      const config = await fetchRosDataSourceConfig();
+      if (sessionStorage.getItem(restoreLocalConfigKey) === "true") departingConfig = loadLocalRosNavConfig();
+      sessionStorage.removeItem(restoreLocalConfigKey);
+    } catch { /* 无法访问标签页缓存时仍可从后端加载。 */ }
+    try {
+      const remoteConfig = await fetchRosDataSourceConfig();
+      if (controllerDisposed) return;
+      const config = departingConfig || remoteConfig;
       saveLocalRosNavConfig(config);
       if (applyRosDataSourceConfig(config)) {
         shouldApplyDefaultDisplays = false;
       }
     } catch {
+      if (controllerDisposed) return;
       const localConfig = loadLocalRosNavConfig();
       if (localConfig && applyRosDataSourceConfig(localConfig)) {
         shouldApplyDefaultDisplays = false;
       }
     } finally {
+      if (controllerDisposed) return;
       if (shouldApplyDefaultDisplays) {
         ensureDefaultNavDisplays();
       }
@@ -2184,6 +2207,13 @@ export function useNavigationController(
     }).finally(() => {
       navExitSaveInFlight = null;
     });
+  }
+  /** 页面刷新不一定触发 Vue 卸载，先同步存本机，避免丢失尚未提交的话题配置。 */
+  function cacheRosConfigOnPageExit() {
+    if (!rosDataSourceConfigLoaded.value) return;
+    saveLocalRosNavConfig(buildRosDataSourceConfig());
+    try { sessionStorage.setItem(restoreLocalConfigKey, "true"); }
+    catch (error) { console.warn("无法标记当前标签页的 ROS 配置恢复", error); }
   }
   async function inspectRosNavSource() {
     rosInspectLoading.value = true;
@@ -3517,11 +3547,15 @@ export function useNavigationController(
     () => updateOfflineMapVisualSettings(),
   );
   onMounted(() => {
+    window.addEventListener("pagehide", cacheRosConfigOnPageExit);
     document.addEventListener("mousedown", handleDocumentMouseDown);
   });
   onBeforeUnmount(() => {
+    controllerDisposed = true;
+    window.removeEventListener("pagehide", cacheRosConfigOnPageExit);
     document.removeEventListener("mousedown", handleDocumentMouseDown);
     if (props.tool.key === "ros_nav_test") {
+      cacheRosConfigOnPageExit();
       saveRosNavConfigOnExit();
     }
 

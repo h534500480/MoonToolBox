@@ -4,5 +4,6 @@ pydantic
 pyyaml
 pillow
 websockets
+asyncssh
 pystray
 numpy

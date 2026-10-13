@@ -13,6 +13,7 @@ export function useTaskNavigation(
 ) {
   const status = ref<NavigationConnectionState>({
     connected: false,
+    connectionTarget: "",
     ready: false,
     contextFresh: false,
     localizationFresh: false,
@@ -20,6 +21,8 @@ export function useTaskNavigation(
     stage: "状态未知",
     scanState: "—",
     requestId: "",
+    recoverableGoal: false,
+    retainedPaused: false,
     message: "请连接 ROS，任务未下发。",
   });
   const transport = new RosNavigationTransport(

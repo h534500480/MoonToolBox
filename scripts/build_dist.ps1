@@ -58,7 +58,7 @@ try {
     $env:PYTHONPATH = Join-Path $Root "backend"
     # 保留编译缓存，但每次重新汇集运行目录，避免历史文件进入交付包。
     Clear-Output (Join-Path $Build "desktop.dist")
-    Invoke-Checked $Python @("-m", "nuitka", "--mode=standalone", "--msvc=latest", "--enable-plugin=tk-inter", "--include-package=app", "--include-package=uvicorn", "--include-package=pystray", "--windows-console-mode=disable", "--output-dir=build/desktop", "--output-filename=ROSPlatform.exe", "--assume-yes-for-downloads", "--report=build/desktop-report.xml", "--jobs=$Jobs", "backend/desktop.py")
+    Invoke-Checked $Python @("-m", "nuitka", "--mode=standalone", "--msvc=latest", "--enable-plugin=tk-inter", "--include-package=app", "--include-package=uvicorn", "--include-package=pystray", "--include-package=asyncssh", "--windows-console-mode=disable", "--output-dir=build/desktop", "--output-filename=ROSPlatform.exe", "--assume-yes-for-downloads", "--report=build/desktop-report.xml", "--jobs=$Jobs", "backend/desktop.py")
 } finally { $env:PYTHONPATH = $OldPythonPath }
 
 Write-Host "[4/5] 汇集运行文件并审计源码泄露..."
@@ -68,7 +68,7 @@ Copy-Item -LiteralPath (Join-Path $Build "desktop.dist") -Destination (Join-Path
 # 主程序必须与其依赖处于同级，不分发构建目录或源代码。
 $Runtime = Join-Path $Stage "runtime"
 New-Item -ItemType Directory -Force -Path (Join-Path $Runtime "cpp\build"), (Join-Path $Runtime "frontend") | Out-Null
-foreach ($Name in @("pcd_map_cli", "pcd_tile_cli", "global_relocalization_cli", "nav_pcd_preview_cli")) {
+foreach ($Name in @("pcd_map_cli", "pcd_tile_cli", "global_relocalization_cli", "nav_pcd_preview_cli", "mapping_edit_cli")) {
     Copy-Item -LiteralPath (Join-Path $Root "build\cpp-release\$Name.exe") -Destination (Join-Path $Runtime "cpp\build\$Name.exe")
 }
 Copy-Item -LiteralPath (Join-Path $FrontendBuild "dist") -Destination (Join-Path $Runtime "frontend\dist") -Recurse

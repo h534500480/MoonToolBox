@@ -30,6 +30,8 @@ import {
   parseTasks,
   taskDistance,
   validTaskPose,
+  validTaskPointAction,
+  validTaskRepeat,
   type NavigationTask,
   type TaskPoint,
   type TaskPose,
@@ -42,7 +44,10 @@ import {
   isRunActive,
   runStatusLabels,
   type NavigationTransport,
+  type PointActionExecutor,
 } from "../lib/navigationRunner";
+import type { CustomCommand } from "../lib/customCommands";
+import PlatformSelect from "./PlatformSelect.vue";
 import type { NavigationConnectionState } from "../lib/rosNavigationTransport";
 import { interaction } from "../platform/interaction";
 import {
@@ -55,6 +60,8 @@ const props = defineProps<{
   frame: string;
   viewer: TaskScene | null;
   transport?: NavigationTransport;
+  pointActionExecutor?: PointActionExecutor;
+  commandPresets?: CustomCommand[];
   navigationStatus?: NavigationConnectionState;
 }>();
 const emit = defineEmits<{
@@ -133,6 +140,17 @@ const collapsed = ref(false),
   picking = ref(false);
 const draft = ref<TaskPoint | null>(null),
   hasPose = ref(false);
+const selectedCommandPreset = ref("");
+const commandPresetOptions = computed(() => [
+  { value: "", label: "手动输入" },
+  ...(props.commandPresets || []).map(item => ({ value: item.id, label: item.name })),
+]);
+function chooseCommandPreset(value: string | boolean) {
+  selectedCommandPreset.value = String(value);
+  const preset = props.commandPresets?.find(item => item.id === value);
+  if (draft.value && preset) draft.value.arrivalCommand = preset.command;
+  persistMapDraft();
+}
 const pointSection = ref<HTMLElement | null>(null);
 /** 只滚动任务列表，不触发页面或三维工作区滚动；等待编辑面板布局完成。 */
 watch(
@@ -184,13 +202,18 @@ const compatible = computed(() => task.value?.frame === props.frame);
 const fileInput = ref<HTMLInputElement>();
 const creating = ref(false),
   newName = ref(""),
-  newKind = ref("自定义任务");
+  newKind = ref("自定义任务"),
+  newRepeat = ref(false),
+  newRepeatCount = ref(2),
+  newLoopInterval = ref(0);
+const singleMode = ref(false), singleTarget = ref<TaskPoint | null>(null), singleId = ref(createTaskId());
 const nameInput = ref<HTMLInputElement>();
 const runner = new NavigationRunner(
   props.transport ?? navigationTransport,
   (state) => {
     execution.value = state;
   },
+  props.pointActionExecutor,
 );
 const execution = ref({ ...runner.state });
 const running = computed(() => isRunActive(execution.value));
@@ -198,19 +221,108 @@ const locked = computed(
   () => running.value && execution.value.taskId === task.value?.id,
 );
 const selectedRun = computed(() => execution.value.taskId === task.value?.id);
+const singleRunning = computed(() => running.value && execution.value.taskId === singleId.value);
+const recoveryChoice = ref<{ goalId: string; command: "pause" | "cancel" } | null>(null);
+const recoveryPending = ref(false);
+const recoveryMessage = ref("");
+const canRecover = computed(() => !running.value && !recoveryPending.value &&
+  !!props.navigationStatus?.recoverableGoal && !!props.transport?.recoverHeldGoal);
+const canCancelMachine = computed(() => !recoveryPending.value &&
+  !!props.navigationStatus?.connected && !!props.transport?.cancelMachineGoal);
+watch(() => props.navigationStatus?.requestId, () => {
+  if (recoveryChoice.value?.command === "pause") recoveryChoice.value = null;
+});
+watch(() => props.navigationStatus?.connectionTarget, () => {
+  recoveryChoice.value = null;
+  recoveryMessage.value = "";
+});
+/** 无本地任务会话时只打开确认，不把页面看到的外部目标直接当成本任务。 */
+function openRecovery(command: "pause" | "cancel") {
+  if (!canRecover.value || !props.navigationStatus?.requestId) return;
+  recoveryChoice.value = { goalId: props.navigationStatus.requestId, command };
+}
+function openMachineCancel() {
+  if (!canCancelMachine.value) return;
+  recoveryChoice.value = { goalId: "", command: "cancel" };
+}
+async function confirmRecovery() {
+  const choice = recoveryChoice.value;
+  if (!choice || recoveryPending.value) return;
+  recoveryPending.value = true;
+  try {
+    const clearSingleTarget = choice.command === "cancel" && singleMode.value;
+    const result = choice.command === "cancel"
+      ? running.value
+        ? await runner.cancelMachineGoal()
+        : await props.transport!.cancelMachineGoal!()
+      : await props.transport!.recoverHeldGoal!("pause", choice.goalId);
+    if (result.ok && clearSingleTarget) await cancelSingle();
+    recoveryMessage.value = result.message;
+  } catch (error) {
+    recoveryMessage.value = `残留目标控制失败：${(error as Error).message}`;
+  } finally {
+    recoveryPending.value = false;
+    recoveryChoice.value = null;
+  }
+}
+/** 单点目标沿用任务传输协议，但仅作为会话草稿，不写入任务列表。 */
+function singleTask(): NavigationTask | null {
+  if (!singleTarget.value) return null;
+  return { id: singleId.value, name: "单点导航", frame: props.frame,
+    createdAt: new Date().toISOString(), points: [{ ...singleTarget.value }], repeatCount: 1, loopIntervalSeconds: 0 };
+}
+async function cancelSingle(): Promise<boolean> {
+  if (singleRunning.value) {
+    await runner.control("cancel");
+    if (isRunActive(runner.state)) {
+      message.value = runner.state.message || "目标未确认取消，保留单点目标。";
+      return false;
+    }
+  }
+  singleMode.value = false;
+  singleTarget.value = null;
+  props.viewer?.clearInitialPoseCandidate();
+  picking.value = false;
+  emit("picking", false);
+  singleId.value = createTaskId();
+  return true;
+}
+function beginSingle() {
+  if (task.value || running.value) return;
+  runner.clearResult();
+  singleMode.value = true;
+  singleTarget.value = null;
+  singleId.value = createTaskId();
+  picking.value = true;
+  emit("picking", true);
+  message.value = "在主视图按导航打点方式设置单点目标，再点击开始任务。";
+}
 onBeforeUnmount(() => runner.dispose());
 async function command(value: "start" | "pause" | "resume" | "cancel") {
+  if (value === "cancel") {
+    openMachineCancel();
+    return;
+  }
   if (value === "start") {
-    if (!task.value || draft.value || !compatible.value || running.value)
+    const target = singleMode.value ? singleTask() : task.value;
+    if (!target || draft.value || target.frame !== props.frame || running.value)
       return;
-    await runner.start(task.value);
+    await runner.start(target);
+    if (singleMode.value && singleRunning.value) { picking.value = false; emit("picking", false); }
+  } else if (!running.value && value === "pause" && canRecover.value) {
+    openRecovery("pause");
+    return;
   } else await runner.control(value);
   // 执行结果由进度区持续展示，避免同一条消息再遮挡任务进度。
   message.value = execution.value.total ? "" : execution.value.message;
 }
 async function openCreate() {
+  if (!(await cancelSingle())) return;
   newName.value = `导航任务 ${tasks.value.length + 1}`;
   newKind.value = "自定义任务";
+  newRepeat.value = false;
+  newRepeatCount.value = 2;
+  newLoopInterval.value = 0;
   creating.value = true;
   await nextTick();
   nameInput.value?.focus();
@@ -238,11 +350,11 @@ watch(
   { deep: true },
 );
 watch(
-  () => [props.active, props.frame, task.value] as const,
+  () => [props.active, props.frame, task.value, singleMode.value, singleTarget.value] as const,
   () => {
     emit(
       "points",
-      props.active && compatible.value ? task.value?.points || [] : [],
+      props.active ? (singleMode.value && !task.value ? (singleTarget.value ? [singleTarget.value] : []) : compatible.value ? task.value?.points || [] : []) : [],
     );
   },
   { deep: true, immediate: true },
@@ -265,7 +377,8 @@ function cancelEdit() {
   draft.value = null;
   hasPose.value = false;
 }
-function selectTask(id: string) {
+async function selectTask(id: string) {
+  if (singleMode.value && !(await cancelSingle())) return;
   cancelEdit();
   selectedId.value = id;
 }
@@ -278,6 +391,11 @@ function createTask() {
     message.value = "任务数量已达 200，请先导出并删除不需要的任务。";
     return;
   }
+  const repeatCount = newRepeat.value ? newRepeatCount.value : 1;
+  if (!validTaskRepeat({ repeatCount, loopIntervalSeconds: newRepeat.value ? newLoopInterval.value : 0 } as NavigationTask)) {
+    message.value = "循环次数需为 1～100，间隔需为 0～3600 秒。";
+    return;
+  }
   cancelEdit();
   const value: NavigationTask = {
     id: createTaskId(),
@@ -286,6 +404,8 @@ function createTask() {
     frame: props.frame,
     createdAt: new Date().toISOString(),
     points: [],
+    repeatCount,
+    loopIntervalSeconds: newRepeat.value ? newLoopInterval.value : 0,
   };
   tasks.value.push(value);
   selectedId.value = value.id;
@@ -301,8 +421,15 @@ function beginAddPoint() {
   choosingPoint.value = true;
 }
 function editPoint(point?: TaskPoint) {
-  if (locked.value) {
-    message.value = "执行中的任务不可编辑，请先取消任务。";
+  if (singleMode.value && singleTarget.value?.id === point?.id) {
+    if (!singleTarget.value || singleRunning.value) return;
+    props.viewer?.editTaskPose(singleTarget.value);
+    picking.value = true;
+    emit("picking", true);
+    return;
+  }
+  if (locked.value && !point) {
+    message.value = "执行中只能调整已有点位。";
     return;
   }
   if (!point && (task.value?.points.length || 0) >= 1000) {
@@ -326,12 +453,19 @@ function editPoint(point?: TaskPoint) {
         yaw: 0,
         roll: 0,
         pitch: 0,
+        arrivalCommand: "",
+        waitAfterCommandSeconds: 0,
       };
+  selectedCommandPreset.value = props.commandPresets?.find(item => item.command === draft.value?.arrivalCommand)?.id || "";
   hasPose.value = !!point;
   if (point) props.viewer?.editTaskPose(point);
 }
 /** 坐标轴只更新选中点；连续地图模式实时保存，普通编辑保留手动确认。 */
 function receivePose(pose: TaskPose) {
+  if (singleMode.value && !task.value && singleTarget.value && !singleRunning.value && validTaskPose(pose)) {
+    singleTarget.value = { ...singleTarget.value, ...pose };
+    return;
+  }
   if (!draft.value || !validTaskPose(pose)) return;
   Object.assign(draft.value, {
     x: Number(pose.x.toFixed(3)),
@@ -346,6 +480,11 @@ function receivePose(pose: TaskPose) {
 }
 /** 地图空白处完成点选后直接入列，保留连续打点与当前点坐标轴。 */
 function placeMapPoint(pose: TaskPose) {
+  if (singleMode.value && !task.value && !singleRunning.value && validTaskPose(pose)) {
+    singleTarget.value = { ...pose, id: singleTarget.value?.id || createTaskId(), name: "单点目标" };
+    props.viewer?.editTaskPose(pose);
+    return;
+  }
   if (
     !mapAdding.value ||
     locked.value ||
@@ -363,6 +502,8 @@ function placeMapPoint(pose: TaskPose) {
     ...pose,
     id: createTaskId(),
     name: `点位 ${task.value.points.length + 1}`,
+    arrivalCommand: "",
+    waitAfterCommandSeconds: 0,
   };
   task.value.points.push(point);
   draft.value = { ...point };
@@ -375,6 +516,7 @@ function persistMapDraft() {
     !draft.value ||
     !validTaskPose(draft.value) ||
     !draft.value.name.trim()
+    || !validTaskPointAction(draft.value)
   )
     return;
   const index = task.value.points.findIndex(
@@ -417,16 +559,17 @@ function updatePose() {
 function clearEditedResult() {
   if (selectedRun.value && !running.value) runner.clearResult();
 }
-function savePoint() {
-  if (locked.value || !compatible.value) return;
+async function savePoint() {
+  if (!compatible.value || (locked.value && draftIndex.value < 0)) return;
   if (
     !task.value ||
     !draft.value ||
     !hasPose.value ||
     !validTaskPose(draft.value) ||
+    !validTaskPointAction(draft.value) ||
     !draft.value.name.trim()
   ) {
-    message.value = "请填写点位名称并设置有效坐标。";
+    message.value = "请检查点位名称、坐标、指令长度及等待时间（0～3600 秒）。";
     return;
   }
   clearEditedResult();
@@ -434,6 +577,11 @@ function savePoint() {
     (point) => point.id === draft.value!.id,
   );
   const point = { ...draft.value, name: draft.value.name.trim() };
+  if (locked.value) {
+    const result = await runner.updatePoint(point);
+    if (!result.ok) { message.value = result.message; return; }
+    message.value = result.message;
+  }
   if (index < 0) task.value.points.push(point);
   else task.value.points[index] = point;
   cancelEdit();
@@ -766,6 +914,11 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
               <option>前往点位</option>
             </select></label
           >
+          <label class="task-create-field"><span>路线循环</span><input v-model="newRepeat" type="checkbox" /></label>
+          <template v-if="newRepeat">
+            <label class="task-create-field"><span>循环次数</span><input v-model.number="newRepeatCount" type="number" min="2" max="100" required /></label>
+            <label class="task-create-field"><span>轮次间隔 s</span><input v-model.number="newLoopInterval" type="number" min="0" max="3600" step="1" required /></label>
+          </template>
           <p class="task-create-hint">
             坐标系 <span>{{ frame }}</span>
           </p>
@@ -826,6 +979,39 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
           </footer>
         </form></Transition
       >
+      <Transition name="task-fade">
+        <div v-if="recoveryChoice" class="task-create-backdrop" @click="!recoveryPending && (recoveryChoice = null)"></div>
+      </Transition>
+      <Transition name="task-fade">
+        <form
+          v-if="recoveryChoice"
+          class="glass-panel task-create-dialog"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="task-recovery-title"
+          @submit.prevent="confirmRecovery"
+          @keydown.esc="!recoveryPending && (recoveryChoice = null)"
+        >
+          <header>
+            <strong id="task-recovery-title">{{ recoveryChoice.command === 'cancel' ? '取消当前机器导航' : '暂停导航端残留目标' }}</strong>
+            <button type="button" :disabled="recoveryPending" aria-label="关闭残留目标确认" @click="recoveryChoice = null"><X :size="16" /></button>
+          </header>
+          <p v-if="recoveryChoice.command === 'cancel'" class="task-delete-copy">
+            确认取消当前 ROS 连接 <code>{{ navigationStatus?.connectionTarget }}</code> 所对应机器上的导航目标？这也会取消其他页面下发的目标；不依赖任务编号。
+          </p>
+          <p v-else class="task-delete-copy">
+            当前页面没有该目标的执行会话。确认暂停目标 <code>{{ recoveryChoice.goalId }}</code>？这可能是其他控制端下发的目标。
+          </p>
+          <footer>
+            <button type="button" :disabled="recoveryPending" @click="recoveryChoice = null">返回</button>
+            <button
+              type="submit"
+              class="primary-btn task-delete-confirm"
+              :disabled="recoveryPending || (recoveryChoice.command === 'cancel' ? !canCancelMachine : !navigationStatus?.recoverableGoal || navigationStatus.requestId !== recoveryChoice.goalId)"
+            >{{ recoveryPending ? '等待导航端确认…' : `确认${recoveryChoice.command === 'pause' ? '暂停' : '取消'}` }}</button>
+          </footer>
+        </form>
+      </Transition>
       <Transition name="task-fade"
         ><aside
           v-if="task"
@@ -854,6 +1040,10 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                 @blur="task.name = task.name.trim() || '未命名任务'"
                 @change="clearEditedResult"
             /></label>
+            <div class="task-repeat-settings">
+              <label>循环次数 <input v-model.number="task.repeatCount" type="number" min="1" max="100" :disabled="locked" @change="validTaskRepeat(task) ? clearEditedResult() : (task.repeatCount = 1)" /></label>
+              <label>轮次间隔 s <input v-model.number="task.loopIntervalSeconds" type="number" min="0" max="3600" step="1" :disabled="locked" @change="validTaskRepeat(task) ? clearEditedResult() : (task.loopIntervalSeconds = 0)" /></label>
+            </div>
             <Transition name="task-fade"
               ><dl v-if="!draft" class="task-metadata">
                 <dt>任务类型</dt>
@@ -959,7 +1149,9 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                       selectedRun && running && index === execution.index
                     "
                     >{{ runStatusLabels[execution.status] }}</small
-                  ></strong
+                  ><small v-else-if="point.arrivalCommand?.trim() || point.waitAfterCommandSeconds" class="task-point-action-summary">
+                    {{ point.arrivalCommand?.trim() ? '到点指令' : '' }}{{ point.arrivalCommand?.trim() && point.waitAfterCommandSeconds ? ' · ' : '' }}{{ point.waitAfterCommandSeconds ? `等待 ${point.waitAfterCommandSeconds} s` : '' }}
+                  </small></strong
                 >
                 <div class="task-point-actions">
                   <button
@@ -970,7 +1162,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                   >
                     <LocateFixed :size="14" /></button
                   ><button
-                    :disabled="!compatible || locked"
+                    :disabled="!compatible || (locked && execution.status === 'cancelling')"
                     title="编辑点位"
                     :aria-label="`编辑点位：${point.name}`"
                     @click="editPoint(point)"
@@ -1074,11 +1266,47 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                     @change="updatePose"
                 /></label>
               </div>
+              <section class="task-point-action" aria-label="到点后动作">
+                <h4>到点后动作</h4>
+                <div class="task-action-preset">
+                  <span>套用已有指令</span>
+                  <PlatformSelect
+                    :model-value="selectedCommandPreset"
+                    :options="commandPresetOptions"
+                    :disabled="!commandPresets?.length"
+                    label="套用自定义指令"
+                    @update:model-value="chooseCommandPreset"
+                  />
+                </div>
+                <label>执行指令
+                  <textarea
+                    v-model="draft.arrivalCommand"
+                    class="text-field task-action-command"
+                    rows="3"
+                    maxlength="8192"
+                    placeholder="到达点位后执行；留空则跳过"
+                    @input="selectedCommandPreset = ''"
+                    @change="persistMapDraft"
+                  ></textarea>
+                </label>
+                <label>指令完成后等待（秒）
+                  <input
+                    v-model.number="draft.waitAfterCommandSeconds"
+                    class="text-field"
+                    type="number"
+                    min="0"
+                    max="3600"
+                    step="0.1"
+                    @change="persistMapDraft"
+                  />
+                </label>
+                <p>远端命令退出码为 0 后开始等待；命令未结束或失败时不会前往下一点。</p>
+              </section>
               <p v-if="hasPose && !picking">{{ poseHelperHint }}</p>
               <div v-if="!mapAdding" class="task-actions task-editor-actions">
                 <button
                   class="primary-btn"
-                  :disabled="!hasPose || picking"
+                  :disabled="!hasPose || picking || (locked && execution.status === 'cancelling')"
                   @click="savePoint"
                 >
                   保存点位</button
@@ -1118,23 +1346,26 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             }}</span
           >
           <small>{{
-            navigationStatus.ready
+            recoveryMessage || (navigationStatus.ready
               ? "状态实时更新"
               : running &&
                   navigationStatus.contextFresh &&
                   navigationStatus.localizationFresh
                 ? execution.message
-                : navigationStatus.message
+                : navigationStatus.message)
           }}</small>
         </div></Transition
       >
       <div class="platform-toolbelt glass task-controls">
+        <button :disabled="!!task || (running && !singleRunning)" @click="singleMode ? cancelSingle() : beginSingle()">
+          <MapPin :size="14" />{{ singleMode ? '取消目标' : '单点导航' }}
+        </button>
         <button
           :disabled="
-            !task?.points.length ||
+            !(singleMode ? singleTarget : task?.points.length) ||
             !!draft ||
             mapAdding ||
-            !compatible ||
+            (!singleMode && !compatible) ||
             running ||
             (navigationStatus && !navigationStatus.ready)
           "
@@ -1154,17 +1385,14 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
           <Play :size="14" />继续
         </button>
         <button
-          :disabled="execution.status !== 'running'"
+          :disabled="!['running', 'waiting', 'blocked', 'unknown'].includes(execution.status) && (!canRecover || navigationStatus?.retainedPaused)"
           @click="command('pause')"
         >
           <Pause :size="14" />暂停
         </button>
         <button
-          :disabled="
-            !['sending', 'running', 'paused', 'blocked', 'unknown'].includes(
-              execution.status,
-            )
-          "
+          :disabled="!canCancelMachine"
+          title="取消当前 ROS 连接机器的导航目标"
           @click="command('cancel')"
         >
           <Square :size="14" />取消任务
@@ -1182,7 +1410,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
               {{ runStatusLabels[execution.status] }}</strong
             ><span
               >{{ execution.completed }} / {{ execution.total }} 已完成 ·
-              {{ execution.pointName }}</span
+              第 {{ execution.cycle }} / {{ execution.cycles }} 轮 · {{ execution.pointName }}</span
             ><progress
               :value="execution.completed"
               :max="execution.total"
@@ -1411,7 +1639,13 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
 .task-controls {
   align-items: center;
   width: max-content;
+  max-width: calc(100vw - 24px);
+  overflow-x: auto;
 }
+.task-repeat-settings { display: flex; gap: 8px; margin: 8px 0; font-size: 11px; }
+.task-repeat-settings label { display: flex; align-items: center; gap: 5px; }
+.task-repeat-settings input { width: 62px; padding: 4px; border: 1px solid #c8c2b5; border-radius: 6px; background: #fff9; }
+.task-create-dialog input[type="checkbox"] { width: 16px; height: 16px; accent-color: #758b71; }
 .task-controls button {
   white-space: nowrap;
   flex-shrink: 0;
@@ -1862,6 +2096,36 @@ button:disabled {
   color: var(--panel-muted);
   margin: 0;
 }
+.task-point-action {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--panel-line);
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.24);
+}
+.task-point-action h4 {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 650;
+}
+.task-action-preset {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10px;
+}
+.task-action-preset .platform-select { flex: 1; }
+.task-action-command {
+  width: 100%;
+  min-height: 66px;
+  resize: vertical;
+  font-family: "Cascadia Code", Consolas, monospace;
+  line-height: 1.45;
+}
+.task-point-action-summary { color: var(--panel-muted); }
 .task-details .task-actions button {
   height: 28px;
   padding: 0 7px;

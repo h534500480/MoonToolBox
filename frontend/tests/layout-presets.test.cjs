@@ -24,6 +24,21 @@ const assert = require("node:assert/strict");
       for (const mode of ["定位", "导航", "建图"]) {
         await page.getByRole("button", { name: mode, exact: true }).click();
         await page.waitForTimeout(250);
+        const axisGeometry = await page.locator(".view-axis").evaluate(element => {
+          if (!element.checkVisibility({ visibilityProperty: true })) return null;
+          const frame = element.getBoundingClientRect();
+          return { frame: { width: frame.width, height: frame.height }, buttons: [...element.querySelectorAll("button")].map(button => {
+            const box = button.getBoundingClientRect();
+            return { width: box.width, height: box.height, left: box.left - frame.left, top: box.top - frame.top, right: box.right - frame.left, bottom: box.bottom - frame.top };
+          }) };
+        });
+        if (axisGeometry) {
+          assert.ok(Math.abs(axisGeometry.frame.width - axisGeometry.frame.height) < 1, `${config.width} ${mode} 坐标轴外框被拉伸`);
+          for (const button of axisGeometry.buttons) {
+            assert.ok(Math.abs(button.width - button.height) < 1, `${config.width} ${mode} 坐标轴端点被拉伸`);
+            assert.ok(button.left >= -1 && button.top >= -1 && button.right <= axisGeometry.frame.width + 1 && button.bottom <= axisGeometry.frame.height + 1, `${config.width} ${mode} 坐标轴端点越界`);
+          }
+        }
         const selectors = mode === "定位" ? [".monitor-dock", ".topics-drawer", ".platform-toolbelt", ".pose-widget"] : mode === "导航" ? [".task-sidebar", ".task-controls", ".task-connection", ".pose-widget"] : [".mapping-source-panel", ".mapping-output-panel", ".mapping-control-bar", ".pose-widget"];
         selectors.push(".platform-top-left");
         const boxes = await page.evaluate(selectors => selectors.flatMap(selector => {

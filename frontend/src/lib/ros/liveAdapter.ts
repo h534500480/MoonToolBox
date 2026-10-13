@@ -372,6 +372,21 @@ class SharedRosSession {
 }
 
 const sharedRosSessionMap = new Map<string, SharedRosSession>();
+const activeRosbridgeAdapters = new Set<RosbridgeLiveAdapter>();
+let suspendedAdapters: RosbridgeLiveAdapter[] = [];
+
+// 刷新不能保留 WebSocket；尽力在页面离开时取消订阅并关闭，不清除用户接入意图。
+if (typeof window !== "undefined") {
+  window.addEventListener("pagehide", () => {
+    suspendedAdapters = [...activeRosbridgeAdapters];
+    suspendedAdapters.forEach(adapter => adapter.disconnect());
+  });
+  window.addEventListener("pageshow", event => {
+    const adapters = suspendedAdapters;
+    suspendedAdapters = [];
+    if (event.persisted) adapters.forEach(adapter => void adapter.connect().catch(() => {}));
+  });
+}
 const ROSBRIDGE_HANDSHAKE_TIMEOUT_MIN_MS = 8000;
 
 class MockRosLiveAdapter implements RosLiveAdapter {
@@ -496,6 +511,7 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
   private message = "尚未连接";
   private manualDisconnect = false;
   private connectPromise: Promise<void> | null = null;
+  private cancelConnection: (() => void) | null = null;
   private reconnectTimer = 0;
   private reconnectAttempt = 0;
   private readonly subscriptions = new Map<string, SubscriptionRecord>();
@@ -507,6 +523,7 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
   }
 
   connect(): Promise<void> {
+    activeRosbridgeAdapters.add(this);
     this.manualDisconnect = false;
     if (this.connected) {
       return Promise.resolve();
@@ -519,8 +536,10 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
   }
 
   disconnect(): void {
+    activeRosbridgeAdapters.delete(this);
     this.manualDisconnect = true;
     this.clearReconnectTimer();
+    this.detachAllTopicHandles();
     this.closeRosSocket();
     this.connectPromise = null;
     this.connected = false;
@@ -694,8 +713,10 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
         }
         settled = true;
         window.clearTimeout(timer);
+        this.cancelConnection = null;
         callback();
       };
+      this.cancelConnection = () => finish(() => reject(new Error("ROS 连接已中止")));
 
       ros.once("connection", () => {
         if (!this.isActiveRos(ros, connectionId)) {
@@ -878,6 +899,8 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
         0,
         Math.round(Number(record.options?.throttleRateMs ?? 0) || 0),
       ),
+      // 适配器负责重连恢复，禁止 Topic 再给旧 socket 排队重订阅。
+      reconnect_on_close: false,
     });
     topic.subscribe(record.handler);
     record.topic = topic;
@@ -897,11 +920,13 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
 
   private detachAllTopicHandles() {
     this.subscriptions.forEach((record) => {
-      record.topic = null;
+      this.detachSubscription(record);
     });
   }
 
   private closeRosSocket() {
+    this.cancelConnection?.();
+    this.cancelConnection = null;
     if (!this.ros) {
       return;
     }

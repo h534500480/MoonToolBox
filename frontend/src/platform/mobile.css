@@ -107,12 +107,6 @@ html[data-compact="true"] .pose-values > span {
 html[data-compact="true"] .pose-values b {
   font-size: 9px;
 }
-html[data-compact="true"] .platform-bottom-left {
-  top: 14px;
-  right: 70px;
-  bottom: auto;
-  left: auto;
-}
 html[data-compact="true"] .platform-bottom-left > span {
   display: none;
 }
@@ -239,6 +233,10 @@ html[data-compact="true"] .topics-drawer .topic-list {
 html[data-compact="true"] .topics-drawer > small {
   display: none;
 }
+html[data-compact="true"] .topics-drawer.custom-command-panel > small {
+  display: block;
+  flex-shrink: 0;
+}
 html[data-compact="true"] .nav-side-tools {
   top: var(--mobile-panel-top);
   right: 8px;
@@ -291,6 +289,7 @@ html[data-compact="true"] .task-message {
 }
 html[data-compact="true"] .mapping-source-panel {
   left: 12px;
+  bottom: 70px;
   padding: 10px;
   overflow: auto;
 }
@@ -301,11 +300,13 @@ html[data-compact="true"] .mapping-output-panel {
   overflow: auto;
 }
 html[data-compact="true"] .mapping-panel-header {
-  position: sticky;
-  top: -10px;
+  position: static;
   z-index: 2;
   background: #ece8dd;
   padding-block: 4px;
+}
+html[data-compact="true"] .mapping-reopen {
+  top: var(--mobile-panel-top);
 }
 html[data-compact="true"] .mapping-map-summary {
   padding-block: 8px;

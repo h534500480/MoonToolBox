@@ -54,7 +54,7 @@ export async function runTool(
 }
 
 export async function fetchRosDataSourceConfig(): Promise<RosDataSourceConfig> {
-  const response = await fetch(`${API_BASE}/ros/data-source`);
+  const response = await fetch(`${API_BASE}/ros/data-source`, { signal: AbortSignal.timeout(5000) });
   if (!response.ok) {
     throw new Error("Failed to load ROS data source config");
   }

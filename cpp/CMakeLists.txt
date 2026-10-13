@@ -48,3 +48,10 @@ add_executable(nav_pcd_preview_cli
     src/mapping/pcd_reader.cpp
 )
 target_include_directories(nav_pcd_preview_cli PRIVATE ${COMMON_INCLUDE_DIR})
+
+add_executable(mapping_edit_cli
+    src/mapping_edit_cli/main.cpp
+    src/mapping_edit_cli/neighborhood.cpp
+    src/mapping/pcd_reader.cpp
+)
+target_include_directories(mapping_edit_cli PRIVATE ${COMMON_INCLUDE_DIR})

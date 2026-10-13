@@ -186,13 +186,22 @@ const assert = require("node:assert/strict");
     emit();
     await page.waitForTimeout(100);
     await page.getByRole("button", { name: "取消任务", exact: true }).click();
+    await page.getByRole("button", { name: "确认取消", exact: true }).click();
     await page.waitForTimeout(100);
     assert.match(await page.locator(".task-execution").innerText(), /已取消/);
     assert.equal(goals.length, 2);
     assert.deepEqual(commands, ["pause", "resume", "cancel"]);
+    context = { ...context, request_planid: "", last_result: "planning_failed", goal_active: true };
+    emit();
+    await page.reload();
+    await page.getByRole("button", { name: "导航", exact: true }).click();
+    await page.getByRole("button", { name: "取消任务", exact: true }).click();
+    await page.getByRole("button", { name: "确认取消", exact: true }).click();
+    await page.waitForTimeout(100);
+    assert.deepEqual(commands, ["pause", "resume", "cancel", "cancel"]);
     assert.deepEqual(errors, []);
     console.log(
-      "PASS isolated ROS UI: connect, goal, reached-only sequential dispatch, pause/resume, stale status, empty-id cancellation",
+      "PASS isolated ROS UI: connect, goal, reached-only sequential dispatch, pause/resume, stale status, machine-wide cancellation",
     );
   } finally {
     clearInterval(timer);

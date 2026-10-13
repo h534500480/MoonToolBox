@@ -36,7 +36,7 @@ const goalContext = (id, result = "path_ready", extra = {}) => ({
   paused_by_localization: false,
   ...extra,
 });
-function harness() {
+function harness(withOwnership = false) {
   let now = 10000,
     connected = true;
   const listeners = new Map(),
@@ -50,10 +50,18 @@ function harness() {
     publish: (topic, type, msg) =>
       sent.push({ topic, type, data: JSON.parse(msg.data) }),
   };
+  const ownership = withOwnership ? {
+    available: () => true,
+    acquire: async () => true,
+    owns: () => true,
+    refresh: () => {},
+    dispose: () => {},
+  } : undefined;
   const transport = new RosNavigationTransport(
     () => {},
     () => now,
     { freshnessMs: 3000, acknowledgementMs: 40 },
+    ownership,
   );
   transport.bind(adapter, "robot-a");
   const context = (id, result, extra) =>
@@ -107,6 +115,83 @@ function harness() {
       sent.filter((m) => m.topic === "/nav2_goal_request").at(-1)?.data
         .request_planid,
   };
+}
+{
+  const h = harness(true);
+  h.context("orphan", "planning_failed", { request_sent: true });
+  assert.equal(h.transport.snapshot().recoverableGoal, true);
+  const cancellation = h.transport.recoverHeldGoal("cancel", "orphan");
+  await tick();
+  assert.deepEqual(h.sent.at(-1).data, { command: "cancel" });
+  h.context("", "canceled");
+  assert.equal((await cancellation).ok, true);
+  assert.equal(h.transport.snapshot().recoverableGoal, false);
+  h.dispose();
+}
+{
+  const h = harness(true);
+  h.context("orphan", "planning_failed", { goal_active: true });
+  const pause = h.transport.recoverHeldGoal("pause", "orphan");
+  await tick();
+  h.context("orphan", "planning_failed", { goal_active: true, paused_by_user: true });
+  assert.equal((await pause).ok, true);
+  assert.equal(h.transport.snapshot().retainedPaused, true);
+  assert.equal(h.sent.filter((message) => message.topic === "/nav2_goal_request").length, 0);
+  h.dispose();
+}
+{
+  const h = harness(true);
+  h.context("orphan", "planning_failed", { request_sent: true });
+  h.context("another", "planning_failed", { request_sent: true });
+  assert.equal((await h.transport.recoverHeldGoal("cancel", "orphan")).ok, false);
+  assert.equal(h.sent.length, 0);
+  h.dispose();
+}
+{
+  const h = harness(true);
+  h.context("", "planning_failed", { goal_active: true });
+  assert.equal(h.transport.snapshot().recoverableGoal, false);
+  assert.match(h.transport.snapshot().message, /目标无编号/);
+  h.dispose();
+}
+{
+  const h = harness();
+  h.context("", "planning_failed", { goal_active: true });
+  h.advance(3100);
+  assert.equal(h.transport.snapshot().contextFresh, false);
+  const cancellation = h.transport.cancelMachineGoal();
+  assert.deepEqual(h.sent.at(-1).data, { command: "cancel" });
+  h.context("", "canceled");
+  assert.equal((await cancellation).ok, true);
+  h.dispose();
+}
+{
+  const h = harness();
+  const start = h.runner.start(h.task);
+  const id = h.id();
+  h.context(id, "path_ready");
+  await start;
+  const cancellation = h.runner.cancelMachineGoal();
+  assert.equal(h.runner.state.status, "cancelling");
+  h.context("", "canceled");
+  assert.equal((await cancellation).ok, true);
+  assert.equal(h.runner.state.status, "cancelled");
+  assert.equal(h.transport.snapshot().ready, true);
+  assert.equal(h.sent.filter((message) => message.topic === "/nav2_goal_request").length, 1);
+  const restart = h.runner.start(h.task);
+  assert.equal(h.sent.filter((message) => message.topic === "/nav2_goal_request").length, 2);
+  h.context(h.id(), "planning");
+  await restart;
+  assert.equal(h.runner.state.status, "running");
+  h.dispose();
+}
+{
+  const h = harness();
+  h.context("foreign", "path_ready");
+  const cancellation = h.transport.cancelMachineGoal();
+  h.disconnect();
+  assert.equal((await cancellation).uncertain, true);
+  h.dispose();
 }
 {
   const h = harness();
@@ -185,6 +270,42 @@ function harness() {
     h.sent.filter((m) => m.topic === "/nav2_goal_request").length,
     1,
   );
+  h.dispose();
+}
+{
+  const h = harness();
+  const start = h.runner.start(h.task);
+  const id = h.id();
+  h.context(id, "planning_failed", { goal_active: true, request_sent: true });
+  await start;
+  assert.equal(h.runner.state.status, "unknown");
+  assert.match(h.runner.state.message, /仍保留目标/);
+  const pause = h.runner.control("pause");
+  assert.equal(h.sent.at(-1).topic, "/nav2_goal_control");
+  assert.deepEqual(h.sent.at(-1).data, { command: "pause" });
+  h.context(id, "planning_failed", { goal_active: true, request_sent: true, paused_by_user: true });
+  await pause;
+  assert.equal(h.runner.state.status, "paused");
+  const cancel = h.runner.control("cancel");
+  assert.deepEqual(h.sent.at(-1).data, { command: "cancel" });
+  h.context("", "canceled");
+  await cancel;
+  assert.equal(h.runner.state.status, "cancelled");
+  assert.equal(h.sent.filter((message) => message.topic === "/nav2_goal_request").length, 1);
+  h.dispose();
+}
+{
+  const h = harness();
+  const start = h.runner.start(h.task);
+  const id = h.id();
+  h.context(id, "planning_failed", { request_sent: true });
+  await start;
+  assert.equal(h.runner.state.status, "unknown");
+  const cancel = h.runner.control("cancel");
+  h.context(id, "planning_failed", { request_sent: false });
+  await cancel;
+  assert.equal(h.runner.state.status, "failed");
+  assert.equal(h.sent.filter((message) => message.topic === "/nav2_goal_request").length, 1);
   h.dispose();
 }
 {
@@ -304,5 +425,5 @@ for (const command of ["pause", "cancel"]) {
   h.dispose();
 }
 console.log(
-  "ROS navigation protocol tests passed: correlation, acceptance, completion, sequential dispatch, recovery, localization, stale status, pause/resume/cancel, timeout and foreign goal protection.",
+  "ROS navigation protocol tests passed: correlation, acceptance, completion, sequential dispatch, recovery, localization, machine-wide cancel, stale status, pause/resume/cancel, timeout and foreign goal protection.",
 );

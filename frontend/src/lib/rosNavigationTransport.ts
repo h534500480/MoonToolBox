@@ -58,6 +58,7 @@ interface GoalContext {
 }
 export interface NavigationConnectionState {
   connected: boolean;
+  connectionTarget: string;
   ready: boolean;
   contextFresh: boolean;
   localizationFresh: boolean;
@@ -65,6 +66,8 @@ export interface NavigationConnectionState {
   stage: string;
   scanState: string;
   requestId: string;
+  recoverableGoal: boolean;
+  retainedPaused: boolean;
   message: string;
 }
 interface Pending {
@@ -82,6 +85,14 @@ export class RosNavigationTransport implements NavigationTransport {
   private localization: number | null = null;
   private localizationAt = 0;
   private pending: Pending | null = null;
+  private recovery: { goalId: string; command: "pause" | "cancel"; connectionEpoch: number } | null = null;
+  private contextSequence = 0;
+  private machineCancel: {
+    source: string;
+    epoch: number;
+    afterSequence: number;
+    finish: (result: CommandResult) => void;
+  } | null = null;
   private unsubscribers: (() => void)[] = [];
   private feedback = new Set<(value: GoalFeedback) => void>();
   private progress = new Set<(value: GoalProgress) => void>();
@@ -141,6 +152,7 @@ export class RosNavigationTransport implements NavigationTransport {
     this.refresh();
   }
   private resetFreshness() {
+    this.machineCancel?.finish({ ok: false, uncertain: true, message: "ROS 连接已切换或断开，取消结果未知。" });
     this.connectionEpoch++;
     this.context = null;
     this.contextAt = 0;
@@ -177,6 +189,15 @@ export class RosNavigationTransport implements NavigationTransport {
       (this.active
         ? this.ownership.owns(this.source)
         : this.ownership.available(this.source));
+    const recoverableGoal = !!(
+      contextFresh &&
+      context?.request_planid &&
+      failures.has(context.last_result) &&
+      (context.goal_active || context.request_sent || context.paused_by_user || context.paused_by_localization) &&
+      !this.active &&
+      !this.pending &&
+      owned
+    );
     const message = !connected
       ? "请连接 ROS，任务未下发。"
       : !owned
@@ -190,10 +211,15 @@ export class RosNavigationTransport implements NavigationTransport {
               : !localized
                 ? `定位${this.localization === 0 ? "无效" : "异常"}，队列等待。`
                 : !idle
-                  ? "导航端仍有活动或暂停的目标。"
+                  ? context && failures.has(context.last_result)
+                    ? context.request_planid
+                      ? `${labels[context.last_result]}，但导航端仍有活动或等待的目标。`
+                      : `${labels[context.last_result]}，目标无编号；不可接管暂停，仍可取消当前机器导航。`
+                    : "导航端仍有活动或暂停的目标。"
                   : "导航就绪";
     return {
       connected,
+      connectionTarget: this.source,
       ready: !!(
         owned &&
         contextFresh &&
@@ -214,6 +240,8 @@ export class RosNavigationTransport implements NavigationTransport {
           : "状态未知",
       scanState: contextFresh ? context?.scan_state || "—" : "—",
       requestId: contextFresh ? context?.request_planid || "" : "",
+      recoverableGoal,
+      retainedPaused: !!(contextFresh && context?.paused_by_user),
       message,
     };
   }
@@ -235,7 +263,10 @@ export class RosNavigationTransport implements NavigationTransport {
         throw Error("字段不符合 SCAN context 协议");
       this.context = raw;
       this.contextAt = this.now();
+      this.contextSequence++;
       this.protocolError = "";
+      this.processMachineCancelContext();
+      this.processRecoveryContext();
       this.processContext();
     } catch {
       this.context = null;
@@ -257,6 +288,7 @@ export class RosNavigationTransport implements NavigationTransport {
     this.ownership?.refresh();
     const state = this.snapshot();
     this.changed(state);
+    this.processRecoveryContext();
     if (!this.active) return;
     if (
       (this.ownership && !this.ownership.owns(this.source)) ||
@@ -283,6 +315,38 @@ export class RosNavigationTransport implements NavigationTransport {
       return;
     }
     this.processContext();
+  }
+  /** 机器级取消不依赖前端任务编号，只接受发送后、同一连接上的明确取消终态。 */
+  private processMachineCancelContext() {
+    const pending = this.machineCancel;
+    const context = this.context;
+    if (!pending || !context || pending.source !== this.source ||
+      pending.epoch !== this.connectionEpoch || this.contextSequence <= pending.afterSequence ||
+      !this.adapter?.getConnectionSnapshot().connected)
+      return;
+    if (context.last_result === "canceled" && !context.goal_active && !context.request_sent &&
+      !context.paused_by_user && !context.paused_by_localization) {
+      pending.finish({ ok: true, message: "当前机器导航端已确认取消。" });
+      if (this.active?.source === pending.source)
+        this.finish("cancelled", "当前机器导航端已确认取消。");
+    }
+  }
+  /** 残留目标控制只接受发送前捕获的编号；空编号取消回执仅在同一连接周期内确认。 */
+  private processRecoveryContext() {
+    const recovery = this.recovery;
+    const context = this.context;
+    if (!recovery || !context || !this.pending || this.pending.kind !== recovery.command ||
+      recovery.connectionEpoch !== this.connectionEpoch || !this.adapter?.getConnectionSnapshot().connected ||
+      (this.ownership && !this.ownership.owns(this.source)))
+      return;
+    if (recovery.command === "pause") {
+      if (context.request_planid === recovery.goalId && context.paused_by_user)
+        this.pending.finish({ ok: true, message: "导航端已确认残留目标暂停。" });
+      return;
+    }
+    if ((context.request_planid === recovery.goalId || context.request_planid === "") &&
+      context.last_result === "canceled" && !context.goal_active && !context.request_sent)
+      this.pending.finish({ ok: true, message: "导航端已确认残留目标取消。" });
   }
   /** 只有当前请求的明确到点终态才回报成功；恢复原因与 WAIT_TARGET 均不是完成。 */
   private processContext() {
@@ -312,7 +376,10 @@ export class RosNavigationTransport implements NavigationTransport {
     }
     if (this.pending?.kind === "send" && context.last_result !== "idle")
       this.pending.finish({ ok: true, message: "导航端已确认当前请求。" });
-    if (failures.has(context.last_result)) {
+    const planningFailure = failures.has(context.last_result);
+    const targetStillHeld = context.goal_active || context.request_sent ||
+      context.paused_by_user || context.paused_by_localization;
+    if (planningFailure && !targetStillHeld) {
       this.finish("failed", labels[context.last_result]);
       return;
     }
@@ -324,6 +391,19 @@ export class RosNavigationTransport implements NavigationTransport {
       this.finish("cancelled", "导航端已取消。");
       return;
     }
+    if (this.pending?.kind === "pause" && context.paused_by_user)
+      this.pending.finish({ ok: true, message: "导航端已确认暂停。" });
+    if (context.paused_by_user || context.last_result === "paused") {
+      this.publishProgress("paused", "已由导航端确认人工暂停。");
+      return;
+    }
+    if (
+      context.paused_by_localization ||
+      context.last_result === "paused_by_localization"
+    ) {
+      this.publishProgress("blocked", "导航端因定位异常暂停，等待定位恢复。");
+      return;
+    }
     const health = this.snapshot();
     if (
       this.now() - this.contextAt > this.timeouts.freshnessMs ||
@@ -333,8 +413,6 @@ export class RosNavigationTransport implements NavigationTransport {
       return;
     const reached =
       context.request_completed && context.last_result === "reached";
-    if (this.pending?.kind === "pause" && context.paused_by_user)
-      this.pending.finish({ ok: true, message: "导航端已确认暂停。" });
     if (
       this.pending?.kind === "resume" &&
       !context.paused_by_user &&
@@ -345,15 +423,8 @@ export class RosNavigationTransport implements NavigationTransport {
         context.last_result === "path_ready")
     )
       this.pending.finish({ ok: true, message: "导航端已确认恢复。" });
-    if (context.paused_by_user || context.last_result === "paused") {
-      this.publishProgress("paused", "已由导航端确认人工暂停。");
-      return;
-    }
-    if (
-      context.paused_by_localization ||
-      context.last_result === "paused_by_localization"
-    ) {
-      this.publishProgress("blocked", "导航端因定位异常暂停，等待定位恢复。");
+    if (planningFailure) {
+      this.publishProgress("unknown", `${labels[context.last_result]}，导航端仍保留目标；可尝试暂停或取消。`);
       return;
     }
     if (reached) {
@@ -507,6 +578,72 @@ export class RosNavigationTransport implements NavigationTransport {
       }),
     );
   }
+  /** 页面丢失本地执行会话时，显式接管同编号的规划失败残留目标；协议控制消息不带编号，发送前必须重验上下文。 */
+  async recoverHeldGoal(command: "pause" | "cancel", goalId: string): Promise<CommandResult> {
+    if (!goalId || !this.snapshot().recoverableGoal || this.context?.request_planid !== goalId ||
+      !this.ownership || !this.adapter)
+      return { ok: false, message: "残留目标已变化或不可接管，未发送控制。" };
+    const source = this.source;
+    const epoch = this.connectionEpoch;
+    if (!(await this.ownership.acquire(source)))
+      return { ok: false, message: "其他页面持有导航控制权，未发送控制。" };
+    const context = this.context;
+    if (source !== this.source || epoch !== this.connectionEpoch ||
+      !this.snapshot().recoverableGoal || context?.request_planid !== goalId ||
+      !failures.has(context.last_result) || this.active || this.pending ||
+      (command === "pause" && context.paused_by_user)) {
+      this.ownership.dispose();
+      return { ok: false, message: "残留目标状态已变化，未发送控制。" };
+    }
+    this.recovery = { goalId, command, connectionEpoch: this.connectionEpoch };
+    try {
+      return await this.awaitAcknowledgement(command, () =>
+        this.adapter!.publish(NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+          data: JSON.stringify({ command }),
+        }),
+      );
+    } finally {
+      this.recovery = null;
+      if (!this.active) this.ownership.dispose();
+      this.refresh();
+    }
+  }
+  /** 当前连接机器的全局取消：不携带 request_planid，也不要求本页面持有该任务。 */
+  cancelMachineGoal(): Promise<CommandResult> {
+    if (!this.adapter?.getConnectionSnapshot().connected)
+      return Promise.resolve({ ok: false, message: "ROS 未连接，取消命令未发送。" });
+    if (this.machineCancel)
+      return Promise.resolve({ ok: false, message: "正在等待上一次机器级取消确认。" });
+    const source = this.source;
+    const epoch = this.connectionEpoch;
+    const afterSequence = this.contextSequence;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => pending.finish({
+        ok: false,
+        uncertain: true,
+        message: "取消命令已发送，但未收到导航端取消回执；实际状态未知。",
+      }), this.timeouts.acknowledgementMs);
+      const pending = {
+        source,
+        epoch,
+        afterSequence,
+        finish: (result: CommandResult) => {
+          if (this.machineCancel !== pending) return;
+          clearTimeout(timer);
+          this.machineCancel = null;
+          resolve(result);
+        },
+      };
+      this.machineCancel = pending;
+      try {
+        this.adapter!.publish(NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+          data: JSON.stringify({ command: "cancel" }),
+        });
+      } catch (error) {
+        pending.finish({ ok: false, message: `取消命令未发送：${(error as Error).message}` });
+      }
+    });
+  }
   subscribe(listener: (value: GoalFeedback) => void) {
     this.feedback.add(listener);
     return () => {
@@ -527,6 +664,7 @@ export class RosNavigationTransport implements NavigationTransport {
       uncertain: true,
       message: "页面连接已关闭，导航实际状态未知。",
     });
+    this.machineCancel?.finish({ ok: false, uncertain: true, message: "页面连接已关闭，取消结果未知。" });
     this.unsubscribers.splice(0).forEach((stop) => stop());
     this.feedback.clear();
     this.progress.clear();

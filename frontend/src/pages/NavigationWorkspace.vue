@@ -1,6 +1,7 @@
 <!-- 功能说明：platform 全屏工作台；业务操作保留旧控制器语义并分组放入玻璃面板。 -->
 <script setup lang="ts">
-import { ref, computed, watch } from "vue";
+import { ref, shallowRef, computed, watch, reactive } from "vue";
+import { useMapping } from "../composables/useMapping";
 import { useTaskNavigation } from "../composables/useTaskNavigation";
 import { usePlatformTelemetry } from "../composables/usePlatformTelemetry";
 import {
@@ -20,6 +21,7 @@ import {
   Activity,
   FolderOpen,
   Navigation,
+  TerminalSquare,
   X,
 } from "@lucide/vue";
 import PlatformLauncher from "../components/PlatformLauncher.vue";
@@ -27,8 +29,17 @@ import GlassDrawer from "../components/GlassDrawer.vue";
 import Nav3DViewer from "../components/Nav3DViewer.vue";
 import NavTopicPanelList from "../components/NavTopicPanelList.vue";
 import NavigationTasks from "../components/NavigationTasks.vue";
+import CustomCommandPanel from "../components/CustomCommandPanel.vue";
+import PlatformSelect from "../components/PlatformSelect.vue";
+import { useCustomCommands } from "../composables/useCustomCommands";
+import { buildRosEndpoint, parseRosEndpoint } from "../lib/ros/endpointSettings";
+import type { CustomCommand } from "../lib/customCommands";
 import MappingWorkspace from "../components/MappingWorkspace.vue";
+import type { RasterVisualState } from "../lib/mapping/rasterMap";
+import ViewAxis from "../components/ViewAxis.vue";
+import { useToolbarPlacement } from "../composables/useToolbarPlacement";
 import type { TaskPoint } from "../lib/navigationTasks";
+import type { PointActionExecutor } from "../lib/navigationRunner";
 import DemoDock from "../components/DemoDock.vue";
 import { demoData, demoTopics } from "../platform/demo";
 import { visual, platformState } from "../platform/ui";
@@ -193,12 +204,80 @@ const {
   updateNavSidePanelConfig,
   updateNavFullPanelConfig,
 } = useNavigationController(props, emit);
+const mapping = reactive(useMapping(connectionEnabled, formValues));
+const rasterVisual = shallowRef<RasterVisualState>({ document: null, revision: 0, pixelRevision: 0, editing: false });
+const mappingPanel = ref<InstanceType<typeof MappingWorkspace>>();
+const workspaceElement = ref<HTMLElement>();
+const viewToolbarElement = ref<HTMLElement>();
+const { placement: viewToolbarPlacement } = useToolbarPlacement(workspaceElement, viewToolbarElement);
+const mappingFocusToken = ref(0);
+const viewQuaternion = ref<[number, number, number, number]>([0, 0, 0, 1]);
+function snapAxisView(axis: 'x' | 'y' | 'z', sign: number) { navViewerRef.value?.snapAxisView(axis, sign); }
+function rotateAxisView(dx: number, dy: number) { navViewerRef.value?.rotateAxisView(dx, dy); }
+const mappingCropActive = ref(false);
+const mappingCropVertices = ref(0);
+const mappingCropInside = ref(true);
+function handleMappingCrop(active: boolean, inside: boolean) {
+  mappingCropActive.value = active;
+  mappingCropInside.value = inside;
+  mappingCropVertices.value = 0;
+}
+const rosConnectionReady = computed(() => connectionEnabled.value && rosDataSourceConfigLoaded.value);
+const rosEndpoint = ref(parseRosEndpoint(formValues.ros_bridge_url || ""));
+let locallyBuiltRosUrl = "";
+watch(rosEndpoint, parts => {
+  locallyBuiltRosUrl = buildRosEndpoint(parts);
+  formValues.ros_bridge_url = locallyBuiltRosUrl;
+}, { deep: true });
+watch(() => formValues.ros_bridge_url, value => {
+  if (value !== locallyBuiltRosUrl) rosEndpoint.value = parseRosEndpoint(value || "");
+}, { immediate: true });
+const customCommands = useCustomCommands(() => formValues.ros_bridge_url || "");
+const pointActionExecutor: PointActionExecutor = {
+  ready: customCommands.taskActionError,
+  run: customCommands.runTaskAction,
+};
+const remoteCommandHost = computed(() => parseRosEndpoint(formValues.ros_bridge_url || "").host);
+const remoteCommandLocalPage = ['localhost', '127.0.0.1'].includes(window.location.hostname);
+const remoteCommandReady = computed(() => Boolean(remoteCommandHost.value && customCommands.settings.value.username
+  && customCommands.settings.value.password && (remoteCommandLocalPage
+    || (window.location.protocol === 'https:' && customCommands.settings.value.accessToken))));
+const remoteCommandSettingsOpen = ref(false);
+function openRemoteCommandSettings() {
+  remoteCommandSettingsOpen.value = true;
+  activeDrawer.value = 'settings';
+}
+function onRemoteCommandSettingsToggle(event: Event) {
+  remoteCommandSettingsOpen.value = (event.target as HTMLDetailsElement).open;
+  onDetailsToggle('settings-remote-command', event);
+}
+const commandDraft = ref<CustomCommand>(blankCustomCommand());
+const commandError = ref("");
+function blankCustomCommand(): CustomCommand {
+  return { id: globalThis.crypto?.randomUUID?.() || `command-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+    name: "", description: "", command: "" };
+}
+function openCommandEditor(id?: string) {
+  const existing = customCommands.items.value.find(item => item.id === id);
+  commandDraft.value = existing ? { ...existing } : blankCustomCommand();
+  commandError.value = "";
+  activeDrawer.value = "customCommand";
+}
+function saveCommandDraft() {
+  const error = customCommands.upsert(commandDraft.value);
+  if (error) { commandError.value = error; return; }
+  activeDrawer.value = "";
+}
+function runCustomCommand(id: string) {
+  const command = customCommands.items.value.find(item => item.id === id);
+  if (command) void customCommands.execute(command);
+}
 const { batteryText, speedText } = usePlatformTelemetry(
-  connectionEnabled,
+  rosConnectionReady,
   formValues,
 );
 const { transport: taskTransport, status: taskNavigationStatus } =
-  useTaskNavigation(connectionEnabled, formValues);
+  useTaskNavigation(rosConnectionReady, formValues);
 const activeDrawer = ref("");
 const poseHelperHint =
   "直接拖动箭头或平面移动，拖动外侧圆环旋转，无需切换模式。";
@@ -215,6 +294,8 @@ function switchWorkspace(mode: "localization" | "navigation" | "mapping") {
   navViewerRef.value?.clearInitialPoseCandidate();
   activeDrawer.value = "";
   taskPicking.value = false;
+  mappingCropActive.value = false;
+  mappingCropVertices.value = 0;
   workspaceMode.value = mode;
 }
 /** 工具带抽屉按钮：点击已打开的抽屉时收起，便于配合场景反复操作。 */
@@ -222,7 +303,7 @@ function toggleDrawer(id: string) {
   activeDrawer.value = activeDrawer.value === id ? "" : id;
 }
 // 右侧工具面板：单值互斥展开，null 表示全部收起
-type SideToolId = "topics" | "offlineClip";
+type SideToolId = "topics" | "offlineClip" | "commands";
 const activeSideTool = ref<SideToolId | null>("topics");
 /** 右侧工具栏注册表：新增工具面板时在此追加定义即可接入互斥展开。 */
 const sideTools = computed<
@@ -235,10 +316,14 @@ const sideTools = computed<
     icon: SlidersHorizontal,
     enabled: Boolean(offlineMapPreview.value),
   },
+  { id: "commands", label: "自定义指令", icon: TerminalSquare, enabled: true },
 ]);
 function toggleSideTool(id: SideToolId) {
   activeSideTool.value = activeSideTool.value === id ? null : id;
 }
+watch([workspaceMode, activeSideTool], ([mode, tool]) => {
+  if (mode !== "localization" || tool !== "commands") customCommands.stopAll();
+});
 // 离线地图加载成功后自动展开裁剪面板，清除后回落到话题列表
 watch(offlineMapPreview, (preview) => {
   if (preview && activeSideTool.value !== "offlineClip") {
@@ -294,6 +379,7 @@ const drawerTitles: Record<string, string> = {
   displays: "主视图显示项",
   diagnostics: "诊断与录制",
   custom: "添加话题",
+  customCommand: "配置自定义指令",
 };
 const mainDisplayKindLabels: Record<string, string> = {
   map: "地图",
@@ -358,12 +444,14 @@ function dropTopicFromPanel(topicKey: string) {
 </script>
 <template>
   <main
+    ref="workspaceElement"
     class="navigation-workspace"
     :style="{ '--glass-alpha': visual.hudOpacity }"
   >
     <div class="scene-fill">
       <Nav3DViewer
         ref="navViewerRef"
+        :connection-requested="connectionEnabled"
         :provider="formValues.ros_provider || 'rosbridge'"
         :url="
           connectionEnabled && rosDataSourceConfigLoaded
@@ -371,9 +459,22 @@ function dropTopicFromPanel(topicKey: string) {
             : ''
         "
         :timeout-ms="Number(normalizeRosBridgeTimeoutMs(formValues.timeout_ms))"
-        :fixed-frame="formValues.fixed_frame || 'map'"
+        :fixed-frame="workspaceMode === 'mapping' ? mapping.config.frame : formValues.fixed_frame || 'map'"
+        :mapping-visual="workspaceMode === 'mapping' ? mapping.visual : null"
+        :raster-visual="workspaceMode === 'mapping' ? rasterVisual : null"
+        @raster-paint="(x, y) => mappingPanel?.paintRasterCell(x, y)"
+        @raster-stroke-end="mappingPanel?.endRasterStroke()"
+        :mapping-focus-token="mappingFocusToken"
+        :mapping-crop-active="workspaceMode === 'mapping' && mappingCropActive"
+        :mapping-crop-inside="mappingCropInside"
+        @mapping-crop="mapping.preview($event); mappingCropActive = false"
+        @mapping-crop-vertices="mappingCropVertices = $event"
+        @view-orientation="viewQuaternion = $event"
+        @mapping-camera="(position, distance) => mapping.setCamera(position, distance)"
         :robot-pose-frame="formValues.robot_tf_frame || 'body'"
-        :displays="navMainDisplays"
+        :map-topic="formValues.map_topic || '/debug/loaded_pointcloud_map'"
+        :map-topic-type="rosTopicOptions.find(item => item.key === formValues.map_topic)?.type || (formValues.map_topic === '/map' ? 'nav_msgs/msg/OccupancyGrid' : 'sensor_msgs/msg/PointCloud2')"
+        :displays="workspaceMode === 'mapping' ? [] : navMainDisplays"
         :interaction-mode="
           workspaceMode === 'navigation'
             ? taskPicking
@@ -381,7 +482,7 @@ function dropTopicFromPanel(topicKey: string) {
               : 'none'
             : navInteractionMode
         "
-        :task-points="taskPoints"
+        :task-points="workspaceMode === 'mapping' ? [] : taskPoints"
         :task-editing="workspaceMode === 'navigation'"
         @task-pose-change="taskPanel?.receivePose($event)"
         @task-pose-placed="taskPanel?.placeMapPoint($event)"
@@ -434,11 +535,17 @@ function dropTopicFromPanel(topicKey: string) {
       :frame="formValues.fixed_frame || 'map'"
       :viewer="navViewerRef"
       :transport="taskTransport"
+      :point-action-executor="pointActionExecutor"
+      :command-presets="customCommands.items.value"
       :navigation-status="taskNavigationStatus"
       @picking="taskPicking = $event"
       @points="taskPoints = $event"
     />
-    <MappingWorkspace :active="workspaceMode === 'mapping'" />
+    <MappingWorkspace ref="mappingPanel" :active="workspaceMode === 'mapping'" :controller="mapping"
+      @raster-change="rasterVisual = $event"
+      :crop-active="mappingCropActive" :crop-vertices="mappingCropVertices" @focus="mappingFocusToken++"
+      @crop="handleMappingCrop" @crop-finish="navViewerRef?.completeMappingCrop()"
+      @crop-undo="navViewerRef?.undoMappingCropVertex()" />
     <div class="platform-top-left">
       <PlatformLauncher />
       <div class="glass status-hud">
@@ -627,10 +734,34 @@ function dropTopicFromPanel(topicKey: string) {
         }}</small>
       </aside>
     </Transition>
-    <div v-show="workspaceMode !== 'mapping'" class="platform-bottom-left">
-      <button class="glass pill-button" @click="platformState.cameraReset++">
+    <Transition name="popover">
+      <CustomCommandPanel
+        v-if="workspaceMode === 'localization' && activeSideTool === 'commands'"
+        :items="customCommands.items.value"
+        :ready="remoteCommandReady"
+        :jobs="customCommands.jobs.value"
+        :now="customCommands.now.value"
+        :feedback="customCommands.feedback.value"
+        @add="openCommandEditor()"
+        @edit="openCommandEditor"
+        @remove="customCommands.remove"
+        @execute="runCustomCommand"
+        @settings="openRemoteCommandSettings"
+        @stop="customCommands.stop"
+        @input="customCommands.sendInput"
+        @reorder="customCommands.reorderVisible"
+      />
+    </Transition>
+    <div ref="viewToolbarElement" class="platform-bottom-left" :style="{
+      left: `${viewToolbarPlacement.left}px`, top: `${viewToolbarPlacement.top}px`,
+      right: 'auto', bottom: 'auto',
+      flexDirection: viewToolbarPlacement.layout === 'row' ? 'row' : 'column-reverse',
+      alignItems: viewToolbarPlacement.layout === 'row' ? 'center' : 'flex-end',
+      gap: viewToolbarPlacement.layout === 'row' ? '12px' : '6px',
+    }">
+      <button class="glass pill-button" aria-label="重置视角" @click="platformState.cameraReset++">
         <RotateCcw :size="13" />重置视角</button
-      ><span>探索 · 测试 · 构建 · 面向真实世界的机器人</span>
+      ><ViewAxis v-show="viewToolbarPlacement.axisVisible" :quaternion="viewQuaternion" @snap="snapAxisView" @rotate="rotateAxisView" />
     </div>
     <Transition name="workspace-fade"
       ><div
@@ -646,7 +777,7 @@ function dropTopicFromPanel(topicKey: string) {
         </button>
       </div></Transition
     >
-    <div class="glass pose-widget">
+    <div v-show="workspaceMode !== 'mapping'" class="glass pose-widget">
       <header>
         <strong>机器人位置信息</strong
         ><span class="glass-chip">{{ formValues.fixed_frame || "map" }}</span
@@ -688,6 +819,18 @@ function dropTopicFromPanel(topicKey: string) {
           <p class="feedback" role="alert">{{ customError }}</p>
           <button class="primary-btn" type="submit">添加到监控</button>
         </form></template
+      ><template v-if="activeDrawer === 'customCommand'">
+        <form class="custom-command-form" @submit.prevent="saveCommandDraft">
+          <p class="custom-command-form-hint">输入在目标机执行的完整命令。每次点击启动独立会话；持续命令在列表内显示输出与中断按钮。</p>
+          <label class="field">按钮名称<input v-model="commandDraft.name" class="text-field" maxlength="60" placeholder="例如：关闭雷达" required /></label>
+          <label class="field">说明<input v-model="commandDraft.description" class="text-field" maxlength="160" placeholder="简要说明执行效果" /></label>
+          <label class="field">完整命令
+            <textarea v-model="commandDraft.command" class="text-field custom-command-payload" rows="7" spellcheck="false" maxlength="8192" placeholder="ros2 topic pub -1 /utlidar/switch std_msgs/msg/String &quot;{data: 'OFF'}&quot;" required></textarea>
+          </label>
+          <p v-if="commandError" class="feedback" role="alert">{{ commandError }}</p>
+          <div class="custom-command-form-actions"><button type="button" @click="activeDrawer = ''">取消</button><button type="submit" class="primary-btn">保存按钮</button></div>
+        </form>
+      </template
       ><template v-if="activeDrawer === 'settings'"
         ><section class="layout-preference">
           <label class="field"
@@ -717,17 +860,17 @@ function dropTopicFromPanel(topicKey: string) {
             {{ interaction.preferenceError }}
           </p>
         </section>
+        <div class="settings-shared-host">
+          <label class="field">设备地址 / 主机名<input v-model.trim="rosEndpoint.host" class="text-field" placeholder="10.10.15.3" spellcheck="false" /></label>
+          <p class="feedback">ROS 接入与远程命令共用此地址，端口分别配置。当前 ROS 地址：{{ formValues.ros_bridge_url || '未配置' }}</p>
+        </div>
         <details
           :open="isDetailsOpen('settings-ros', true)"
           @toggle="onDetailsToggle('settings-ros', $event)"
         >
           <summary>ROS 接入</summary>
-          <label class="field"
-            >rosbridge 地址<input
-              v-model="formValues.ros_bridge_url"
-              class="text-field"
-              placeholder="ws://192.168.1.100:9090"
-          /></label>
+          <label class="field">rosbridge 端口<input v-model.number="rosEndpoint.port" class="text-field" type="number" min="1" max="65535" /></label>
+          <label class="field">连接协议<PlatformSelect :model-value="rosEndpoint.secure" label="ROS 接入协议" :options="[{ value: false, label: 'ws' }, { value: true, label: 'wss' }]" @update:model-value="rosEndpoint.secure = $event === true" /></label>
           <label class="field"
             >机器人 TF 坐标系<input
               v-model="formValues.robot_tf_frame"
@@ -754,6 +897,19 @@ function dropTopicFromPanel(topicKey: string) {
             ><span>{{ field.label }}</span
             ><input v-model="formValues[field.key]" class="text-field"
           /></label>
+        </details>
+        <details
+          :open="remoteCommandSettingsOpen || isDetailsOpen('settings-remote-command', false)"
+          @toggle="onRemoteCommandSettingsToggle"
+        >
+          <summary>远程命令连接</summary>
+          <p class="feedback">SSH 目标：{{ remoteCommandHost || '请先填写设备地址' }}。每个持续命令使用独立终端，断链时中断；请先通过系统 SSH 确认主机指纹。</p>
+          <label class="field">SSH 端口<input v-model.number="customCommands.settings.value.port" class="text-field" type="number" min="1" max="65535" /></label>
+          <label class="field">SSH 用户名<input v-model="customCommands.settings.value.username" class="text-field" spellcheck="false" autocomplete="username" /></label>
+          <label class="field">SSH 密码<input v-model="customCommands.settings.value.password" class="text-field" type="password" autocomplete="off" /></label>
+          <label class="field">执行前加载环境（每行一条命令）<textarea v-model="customCommands.settings.value.initCommand" class="text-field custom-command-payload" rows="5" maxlength="2048" spellcheck="false" placeholder="source /opt/ros/humble/setup.bash&#10;source ~/robot_ws/install/setup.bash"></textarea></label>
+          <label v-if="!remoteCommandLocalPage" class="field">局域网远程命令访问令牌<input v-model="customCommands.settings.value.accessToken" class="text-field" type="password" autocomplete="off" /></label>
+          <p class="feedback">SSH 密码和访问令牌只保存在当前页面内存，刷新后需重填。局域网远程命令须通过 HTTPS/WSS 访问。</p>
         </details>
         <details
           :open="isDetailsOpen('settings-offline-map', false)"
@@ -2274,6 +2430,12 @@ function dropTopicFromPanel(topicKey: string) {
 </template>
 
 <style scoped>
+.custom-command-form { display: grid; gap: 2px; }
+.custom-command-form-hint { margin: 4px 0 9px; font-size: 10.5px; line-height: 1.55; color: #77736c; }
+.custom-command-payload { min-height: 116px; resize: vertical; line-height: 1.5; }
+.custom-command-form-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
+.settings-shared-host { padding: 10px 0 12px; border-bottom: 1px solid #ffffff80; }
+.settings-shared-host .feedback { margin: 5px 0 0; overflow-wrap: anywhere; }
 .workspace-fade-enter-active,
 .workspace-fade-leave-active {
   transition: opacity 180ms ease;

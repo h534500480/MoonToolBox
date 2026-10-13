@@ -45,6 +45,7 @@ compile_commands.json
 # Logs and temp files
 logs/
 backend/data/_debug/
+mapping_sessions/
 coverage/
 .coverage
 *.log

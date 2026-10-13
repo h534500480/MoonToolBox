@@ -11,6 +11,16 @@ export interface TaskPose {
 export interface TaskPoint extends TaskPose {
   id: string;
   name: string;
+  arrivalCommand?: string;
+  waitAfterCommandSeconds?: number;
+}
+/** 到点命令作为任务快照保存；等待时长在命令成功退出后才开始计时。 */
+export function validTaskPointAction(point: TaskPoint): boolean {
+  return (point.arrivalCommand === undefined ||
+      (typeof point.arrivalCommand === "string" && point.arrivalCommand.length <= 8192)) &&
+    Number.isFinite(point.waitAfterCommandSeconds ?? 0) &&
+    (point.waitAfterCommandSeconds ?? 0) >= 0 &&
+    (point.waitAfterCommandSeconds ?? 0) <= 3600;
 }
 /** 用相邻点编号校验插入位置，防止点击期间任务切换或顺序变化。 */
 export interface TaskRouteInsertion {
@@ -40,6 +50,14 @@ export interface NavigationTask {
   kind?: string;
   createdAt: string;
   points: TaskPoint[];
+  repeatCount?: number;
+  loopIntervalSeconds?: number;
+}
+/** 缺失循环字段的旧任务按单次执行，间隔只在进入下一轮前生效。 */
+export function validTaskRepeat(task: NavigationTask): boolean {
+  return Number.isInteger(task.repeatCount ?? 1) && (task.repeatCount ?? 1) >= 1 &&
+    (task.repeatCount ?? 1) <= 100 && Number.isFinite(task.loopIntervalSeconds ?? 0) &&
+    (task.loopIntervalSeconds ?? 0) >= 0 && (task.loopIntervalSeconds ?? 0) <= 3600;
 }
 let localIdSequence = 0;
 /** 局域网 HTTP 不保证提供 randomUUID；本地业务编号不依赖安全上下文。 */
@@ -98,14 +116,16 @@ export function parseTasks(raw: string): NavigationTask[] {
         (typeof task.kind !== "string" || !task.kind.trim())) ||
       !Number.isFinite(Date.parse(task.createdAt)) ||
       !Array.isArray(task.points) ||
-      task.points.length > 1000
+      task.points.length > 1000 || !validTaskRepeat(task)
     )
       throw new Error("任务名称、坐标系、时间或点位列表无效。");
     ids.add(task.id);
+    task.repeatCount ??= 1;
+    task.loopIntervalSeconds ??= 0;
     const pointIds = new Set<string>();
     for (const point of task.points) {
       if (
-        !validTaskPose(point) ||
+        !validTaskPose(point) || !validTaskPointAction(point) ||
         typeof point.id !== "string" ||
         pointIds.has(point.id) ||
         typeof point.name !== "string" ||
@@ -115,6 +135,8 @@ export function parseTasks(raw: string): NavigationTask[] {
       pointIds.add(point.id);
       point.roll ??= 0;
       point.pitch ??= 0;
+      point.arrivalCommand ??= "";
+      point.waitAfterCommandSeconds ??= 0;
     }
   }
   return data.tasks;

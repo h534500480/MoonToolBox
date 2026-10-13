@@ -3,8 +3,9 @@ import mimetypes
 from io import BytesIO
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from app.catalog import get_tool_definitions, is_tool_enabled
 from app.paths import DATA_ROOT
@@ -47,9 +48,123 @@ from app.services.ros_data_source import (
 from app.services.ros_runtime_params import list_ros_runtime_params
 from app.services.system_actions import open_path_in_system
 from app.services.imu_calibration import analyze_imu_bag, inspect_imu_bag, run_imu_calibration
+from app.services.mapping_offline import (
+    MAX_UPLOAD, create_session, edit_session, export_path, preview_session,
+    remove_session, sample_session, start_live_session, live_status, stop_live_session,
+)
+import json
+import re
+import shutil
+from app.services.mapping_offline import SESSION_ROOT
 
 
 router = APIRouter()
+
+
+def _mapping_sample_response(payload, session_id):
+    data, meta = payload
+    return Response(content=data, media_type="application/octet-stream", headers={
+        "X-Mapping-Session": session_id,
+        "X-Mapping-Meta": json.dumps(meta, ensure_ascii=True, separators=(",", ":")),
+        "Cache-Control": "no-store",
+    })
+
+
+@router.post("/mapping/offline/import")
+async def post_mapping_offline_import(request: Request):
+    try:
+        SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+        expected = int(request.headers.get("content-length", "0"))
+        if expected > MAX_UPLOAD:
+            raise RuntimeError("PCD 超过 8 GB 上传上限")
+        if expected and shutil.disk_usage(SESSION_ROOT).free < expected * 2 + 256 * 1024**2:
+            raise RuntimeError("临时磁盘空间不足，至少预留原始文件两倍容量及 256 MB")
+        session_id, session = create_session()
+        size = 0
+        try:
+            with session.current.open("wb") as output:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        raise RuntimeError("PCD 超过 8 GB 上传上限")
+                    if size % (64 * 1024**2) < len(chunk) and shutil.disk_usage(SESSION_ROOT).free < 256 * 1024**2:
+                        raise RuntimeError("临时磁盘剩余空间不足 256 MB")
+                    output.write(chunk)
+            if size == 0:
+                raise RuntimeError("PCD 文件为空")
+            settings = {"budget": 60000, "camera": [0, 0, 0], "radius": 0, "nearShare": .75}
+            return _mapping_sample_response(await run_in_threadpool(sample_session, session_id, settings), session_id)
+        except BaseException:
+            remove_session(session_id)
+            raise
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/offline/live")
+def post_mapping_live_start(payload: dict):
+    try:
+        return {"sessionId": start_live_session(payload.get("url"), payload.get("topic"), payload.get("frame"), payload.get("cloudMode", "scan"))}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/mapping/offline/{session_id}/live")
+def get_mapping_live_status(session_id: str):
+    try:
+        return live_status(session_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/offline/{session_id}/live/stop")
+def post_mapping_live_stop(session_id: str, payload: dict):
+    try:
+        sample, status = stop_live_session(session_id, payload)
+        response = _mapping_sample_response(sample, session_id)
+        response.headers["X-Mapping-Live"] = json.dumps(status, ensure_ascii=True, separators=(",", ":"))
+        return response
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/offline/{session_id}/sample")
+def post_mapping_offline_sample(session_id: str, payload: dict):
+    try:
+        return _mapping_sample_response(sample_session(session_id, payload), session_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/offline/{session_id}/preview")
+def post_mapping_offline_preview(session_id: str, payload: dict):
+    try:
+        return _mapping_sample_response(preview_session(session_id, payload.get("spec") or {}, payload.get("display") or {}), session_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/offline/{session_id}/edit")
+def post_mapping_offline_edit(session_id: str, payload: dict):
+    try:
+        return _mapping_sample_response(edit_session(session_id, payload.get("action"), payload.get("display") or {}), session_id)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/mapping/offline/{session_id}/download")
+def get_mapping_offline_download(session_id: str, name: str = "mapping"):
+    try:
+        safe_name = re.sub(r"[^\w\-]", "_", name)[:80] or "mapping"
+        return FileResponse(export_path(session_id), media_type="application/octet-stream", filename=f"{safe_name}.pcd")
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/mapping/offline/{session_id}")
+def delete_mapping_offline(session_id: str):
+    remove_session(session_id)
+    return {"status": "ok"}
 
 
 @router.get("/health")

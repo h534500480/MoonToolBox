@@ -1,0 +1,46 @@
+<!-- 功能说明：隔离建图回归页面，只连接本机测试端口，不读取现场配置或发送机器人命令。 -->
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="UTF-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>建图隔离验收</title>
+  <div id="app"></div>
+  <script type="module">
+    import { createApp, ref, reactive, computed, h } from "vue";
+    import MappingWorkspace from "../src/components/MappingWorkspace.vue";
+    import Nav3DViewer from "../src/components/Nav3DViewer.vue";
+    import { useMapping } from "../src/composables/useMapping.ts";
+    import "../src/styles.css";
+    createApp({
+      setup() {
+        const m = reactive(
+          useMapping(ref(true), {
+            ros_provider: "rosbridge",
+            ros_bridge_url: "ws://127.0.0.1:9199",
+            timeout_ms: "8000",
+          }),
+        );
+        return () =>
+          h("main", { class: "navigation-workspace" }, [
+            h("div", { class: "scene-fill" }, [
+              h(Nav3DViewer, {
+                provider: "rosbridge",
+                url: "",
+                timeoutMs: 8000,
+                fixedFrame: m.config.frame,
+                displays: [],
+                mappingVisual: m.visual,
+              }),
+            ]),
+            h(
+              "p",
+              { style: "position:absolute;top:15px;left:20px;z-index:20" },
+              "隔离测试 · 合成点云与轨迹 · 仅本机 9199",
+            ),
+            h(MappingWorkspace, { active: true, controller: m }),
+          ]);
+      },
+    }).mount("#app");
+  </script>
+</html>

@@ -20,6 +20,7 @@ cpp/build/
 output/
 output_*/
 logs/
+mapping_sessions/
 
 *.log
 *.tmp

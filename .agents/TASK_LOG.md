@@ -1,5 +1,103 @@
 # 任务日志
 
+## 2026-10-08 栅格编辑响应与文件区布局
+
+- 目标：解决加载地图后侧栏操作延迟，并统一 PGM/YAML 导入区域布局。
+- 文件：`frontend/src/components/RasterMapEditor.vue`、`pages/NavigationWorkspace.vue`、`lib/scene/rasterLayer.ts`、`lib/mapping/rasterMap.ts`、`tests/raster-layer.test.mjs`、建图说明、项目地图、本日志。
+- 原因与变更：原实现每次发布状态都把整张栅格重分类并重新上传一张大型 GPU 纹理，切换绘制状态/结束笔画也如此；现分离像素版本与 UI 状态，使用 512×512 纹理块，单笔只刷新命中块，撤销重做才刷新内容。主工作台改用浅引用传递地图，避免深层代理开销。文件区改为 PGM/YAML 两行统一的“类型 + 文件名框 + 选择按钮”，不改配对导入逻辑。内存像素编辑、导出时编码文件的行为保持不变。
+- 验证：栅格格式测试、分块重绘测试、类型检查、生产构建通过；实际目标机器的大地图交互耗时、浏览器视觉布局与 Nav2 地图加载尚未验证。未改外部 ROS 项目，未发布地图或导航命令。
+
+## 2026-10-08 离线二维栅格地图人工编辑
+
+- 目标：在建图工作台添加独立的 PGM/YAML 编辑分类，保持点云与在线导航地图不受影响。
+- 文件：`frontend/src/lib/mapping/rasterMap.ts`、`components/RasterMapEditor.vue`、`components/MappingWorkspace.vue`、`tests/raster-map.test.mjs`、`docs/MAPPING_WORKSPACE.md`、项目地图与本日志。
+- 变更：解析配对 P2/P5 灰度地图与 Nav2 trinary 元数据；本地画布标记空闲/障碍/未知，画笔半径、缩放、20 笔撤销重做、清除副本与成对导出。第五分类始终挂载，避免切分类或收起面板丢失编辑。只支持三态地图，拒绝 scale/raw；限制单边 8192、总 1600 万格。不修改原文件、不自动部署或发布 `/map`。
+- 验证：栅格格式单测、前端类型检查和生产构建通过。目标浏览器实际文件选择、画布性能、大地图内存、Nav2 对导出文件加载和 Android 下载尚未验证。
+
+## 2026-09-28 地图不显示与导航不移动诊断
+
+- 目标：只读核对当前目标机地图接收、导航状态与目标协议，不修改业务实现或外部 ROS 项目。
+- 已确认：目标机 rosbridge 可连接；普通订阅 `/map` 七秒无消息，但 `/map_server` 为 active，`/map_server/map` 服务返回 map 坐标系、954×697、0.05m 分辨率的完整栅格。保存布局中 `/map` 类型正确，透明度为 0.05。定位状态为 1，导航 context 持续收到，`/nav2_goal_request` 有 `/nav2_prerotate_gate` 订阅者；前端请求格式符合其源码解析规则。
+- 推断：静态地图晚加入订阅无法回补，可能涉及 rosbridge 已有订阅的 durability/QoS；应支持 GetMap 只读快照回补，尚未实现或验证 QoS。
+- 用户日志和只读源码确认：经典步态 API 请求返回 -1 后移动桥接会锁定移动直到人工重启，因此导航接受与底盘移动必须分别判断；未自动重启服务、发布导航或速度命令。
+- 验证：ROS 导航协议和连接生命周期隔离测试通过。未复现用户浏览器点击下发，目标是否发送/接受尚未确认；共享连接晚加入缺少状态通知是静态检查发现的疑点，不能据此认定本次根因。仅更新本日志。
+
+## 2026-09-28 独立 Super-LIO mapping 输出接入
+
+- 目标：按用户当前源码输出说明改为 mapping 命名空间、world 单帧累计和独立 IMU 位姿。
+- 文件：`frontend/src/lib/mapping/{model,messages}.ts`、`composables/useMapping.ts`、`lib/scene/mappingLayer.ts`、`components/{MappingWorkspace,Nav3DViewer}.vue`、`tests/{mapping-source.test.mjs,mapping-mock.cjs}`、`backend/app/services/mapping_offline.py`、`tests/test_mapping_offline.py`、建图文档、项目地图、本日志。
+- 变更：默认/项目预设 `/superlio/mapping/{cloud_world,odom,path}`，完整旧预设自动迁移且保留自定义与处理参数。Path 外层 header 整条替换；odom 忽略 child_frame_id，直接绘制 world IMU 位姿并复用点云 GPU 缓冲；独立点云/里程计断流提示。建图视图隔离导航 TF/地图中心，相机按建图位姿/图中心/原点回退。后端归档时间倒退拒绝拼接新会话，界面提示无历史回补、不能误用 global_map/initialpose。
+- 验证：输出契约/迁移/位姿图层 GPU 缓冲复用、原建图 Worker、后端时间倒退保护及 HTTP 回归、类型检查和生产构建通过。实际机器人话题/QoS、外参及保存行为尚未验证。没有修改外部 ROS 项目，也未启动节点或发布消息；未提交或推送，保留既有大分包警告。
+
+## 2026-09-28 刷新与跨工具返回的 ROS 接入恢复
+
+- 目标：检查连接/订阅退出行为，修复返回定位工作台停在演示预览和自动重连停止的问题。
+- 文件：`frontend/src/lib/ros/{liveAdapter,connectionIntent}.ts`、`composables/{useNavigationController,usePlatformTelemetry}.ts`、`components/{Nav3DViewer,NavTopicPanelList}.vue`、`pages/NavigationWorkspace.vue`、`api/client.ts`、`tests/ros-lifecycle.test.mjs`；导航使用文档、项目地图、本日志。
+- 已确认：App 跨工具会卸载页面，原连接意图每次初始化 false；原 pagehide 没有主动协议清理，连接策略有四次重试上限；握手中释放会遗留等待，配置加载完成后可能在已卸载页创建延迟连接。
+- 变更：sessionStorage 记录当前标签页接入意图，加载配置后重新接入；离开同步缓存话题配置，返回一次性优先恢复；pagehide 取消订阅/关闭，BFCache 返回重连；适配器独占重订阅，关闭 Topic 自带重订阅；连续退避、握手取消、卸载/旧代次回调保护；延迟订阅握手前登记。没有恢复导航任务执行，没有连接真实机器狗。
+- 验证：隔离连接生命周期（含连续六次失败后恢复）、ROS 导航协议、任务调度、类型检查、生产构建通过；遥测提前登记订阅，配置读取五秒超时后从本机回退。目标机 rosbridge 资源/网络及真实刷新切换尚未验证，不能断言所有现场失败只由前端造成。保留既有大分包提示，未提交或推送。
+
+## 2026-09-24 完整点云 SOR 与半径离群点
+
+- 目标：离线导入或实时归档封存后，对完整 XYZ 而非显示样本执行两种邻域滤波。
+- 文件：`cpp/src/mapping_edit_cli/{main.cpp,neighborhood.hpp,neighborhood.cpp}`、`cpp/CMakeLists.txt`、`backend/app/services/mapping_offline.py`、`frontend/src/{composables/useMapping.ts,components/MappingWorkspace.vue}`、`tests/test_mapping_offline.py`、`docs/MAPPING_WORKSPACE.md`、项目地图及本日志。
+- 行为：C++ 建精确 KD 树，排除点自身，SOR 用 k 近邻平均距离的全局均值/标准差阈值；半径滤波要求指定半径内至少 k 个邻点。后端仍按预览→应用/取消、撤销/重做操作完整阶段文件；前端解除置灰。内存不足明确报错，不降级为显示样本滤波。
+- 验证：C++ Release、随机点云对照暴力邻域计算、小样本预览/应用/撤销、105 万点 SOR、HTTP 预览接口、前端类型检查与生产构建通过。大于 1 GB 的真实点云、设备内存压力和实际用户文件尚未验证；建图预览请求暂不能中途取消，处理上限为 15 分钟。未提交或推送。
+
+## 2026-09-24 离线 PCD 导入响应式配置克隆修复
+
+- 目标：修复后端导入成功后因 `structuredClone` 直接接收 Vue 代理而报错，以及错误落入浏览器回退分支的问题。
+- 文件：`frontend/src/lib/mapping/model.ts`、`frontend/src/composables/useMapping.ts`、`frontend/tests/mapping.test.mjs`、本日志。
+- 变更：统一生成纯数据配置快照，收窄后端导入失败的捕获范围；后续导入异常清理未完成的临时会话。实时开始、后端导入和浏览器导入共用快照方式。
+- 验证：响应式代理克隆回归、建图单测、前端类型检查与生产构建通过。实际用户 PCD 文件及目标设备导入尚未验证；构建保留原有大分包提示。
+
+## 2026-09-24 大点云编辑与实时归档分层
+
+- 目标：突破浏览器离线导入 100 万点限制，并让实时建图的显示抽样不再充当完整可编辑数据。
+- 文件：cpp/CMakeLists.txt、cpp/src/mapping_edit_cli/main.cpp、cpp/src/mapping/pcd_reader.cpp；backend/app/{api/routes.py,main.py,services/mapping_offline.py}；frontend/src/{components/{MappingWorkspace,Nav3DViewer,PlatformSelect}.vue,composables/useMapping.ts,lib/mapping/{offlineClient,sample,mapping.worker,model}.ts,lib/scene/mappingLayer.ts,pages/NavigationWorkspace.vue}；scripts/{build_dist,install_local}.ps1、.gitignore、.codexignore、docs/MAPPING_WORKSPACE.md、tests/{test_mapping_offline,test_platform}.py、frontend/tests/{mapping,mapping-sample}.test.mjs；项目地图和本日志。
+- 行为：后端临时会话保留离线 PCD / 独立 ROS 点云归档；C++ 对完整 XYZ 执行体素、三维框、屏幕多边形过滤，并按相机邻域与点数预算输出有限预览。实时 Worker 仍生成射线栅格，渲染样本独立于其累计点；结束后编辑/PCD 导出使用归档完整阶段文件。显示预算 1,000～300,000 点，后端最多三步磁盘撤销；大文件 SOR/半径明确禁用。临时目录默认 `mapping_sessions/`（可由 `ROS_PLATFORM_MAPPING_TEMP_DIR` 配置），加入仓库扫描/版本忽略。
+- 验证：C++ Release 构建、vue-tsc、Vite 构建、建图抽样/Worker、超过 100 万点服务测试、HTTP 编辑接口与合成 rosbridge 实时归档通过；新增完整地图话题异常帧不覆盖前一有效帧的回归。重置/卸载时使尚在建立中的归档会话失效并清理，避免迟到连接覆盖新任务。真实 1 GB 文件耗时、设备端 rosbridge 丢帧和 Android/发行包尚未验证。未提交或推送。
+
+## 2026-09-24 主视图点云裁剪改为逐点圈选
+
+- 目标：将拖动矩形裁剪改为点击顶点绘制当前视角的多边形区域。
+- 文件：frontend/src/components/{Nav3DViewer,MappingWorkspace}.vue、pages/NavigationWorkspace.vue、composables/useNavigationController.ts、lib/mapping/{model,cloud}.ts、styles.css、tests/mapping.test.mjs；docs/MAPPING_WORKSPACE.md、项目地图及本日志。
+- 行为：主视图单击添加顶点；至少三点后点击起点或底部“完成选区”，可撤销上一点或取消；Worker 按屏幕多边形内外裁剪，保留镜头后方排除规则和预览→确认流程。
+- 验证：类型检查、生产构建、建图单测通过；尚未在真实 ROS 设备或 Android 安装包上验证交互。未提交或推送。
+
+## 2026-09-24 视角控件改为实际面板避让
+
+- 目标：纠正上轮仅按视口断点定位的不足，解决用户截图中监控面板仍遮挡三维坐标轴与重置视角。
+- 文件：frontend/src/pages/NavigationWorkspace.vue、composables/useToolbarPlacement.ts、lib/toolbarPlacement.ts、platform/mobile.css、tests/toolbar-placement.test.mjs；项目地图和本日志。
+- 行为：监听工作区与浮动面板实际尺寸/增减，按边界寻找行或列布局的无碰撞落点。无完整空位时只显示重置按钮；面板收起后坐标轴自动恢复。移除上一版固定 top/right/bottom 媒体查询和独立 fixed 坐标轴规则。
+- 验证：474×759 浏览器视口实测左侧监控面板、右侧话题栏、右下位姿卡片的边界；关闭右栏后坐标轴自动出现且无交叠。纯布局回归覆盖截图中的 474×759 长面板，以及 560×1258 和双栏极窄情况。类型检查、生产构建通过。
+- 限制：用户若运行既有安装包，需重新构建/安装以取得新前端资源；尚未在该安装包和 Android 实机上验证。未提交或推送。
+
+## 2026-09-24 窄屏视角控件遮挡与旋转范围修正
+
+- 目标：修复三维视角轴、重置视角在窄屏压住监控面板，以及视角拖动和轴向点击受角度限制的问题。
+- 文件：frontend/src/components/{Nav3DViewer,ViewAxis}.vue、pages/NavigationWorkspace.vue、platform/mobile.css；本日志。
+- 变更：700px 以下视角控件避开当前打开的左右面板和右下位姿卡片；350px 以下双侧面板同时展开时暂时隐藏坐标轴，关闭右栏后恢复。取消演示场景原有的窄俯仰限制，轴控件拖动改为同时旋转相机位置和上方向，允许越过极点；轴按钮拖动不误触点击对齐。
+- 验证：560×1258 和 319×778 浏览器视口检查面板/控件边界，点击 Z 轴可到俯视角，拖动可越过原有俯仰范围；类型检查和生产构建通过。
+- 限制：未在 Android 真机和 ROS 实机验证触控手势；极窄屏双侧面板同时打开时为保证内容可见，视角轴需收起右侧话题栏后使用。未提交或推送。
+
+## 2026-09-24 建图交互与导航任务增强
+
+- 目标：补齐离线地图清除、统一下拉样式、主视图点云裁剪和视角坐标轴；导航增加临时单点、循环任务及运行中点位修改。只改本仓库，未触碰外部 Super-LIO 项目。
+- 文件：frontend/src/components/{MappingWorkspace,PlatformSelect,ViewAxis,Nav3DViewer,NavigationTasks}.vue、composables/{useMapping,useNavigationController}.ts、lib/mapping/{model,cloud}.ts、lib/{navigationTasks,navigationRunner}.ts、pages/NavigationWorkspace.vue、platform/mobile.css、styles.css；相关单测与 PCD 测试样本；docs/{MAPPING_WORKSPACE,NAVIGATION_TASKS}.md、项目地图和本日志。
+- 行为：离线 PCD 读取可取消、已导入可清除；点云按当前镜头屏幕矩形投影预览并确认/取消；重置视角焦点按机器人 TF→离线图→配置话题地图→原点回退。单点目标不与选中任务共存；循环次数/间隔写入 version 1 任务，旧文件默认单次；运行中修改当前目标等取消确认后重发，后续点只更新快照。
+- 验证：vue-tsc、Vite 生产构建、建图/任务格式/调度/ROS 适配单测通过。内嵌浏览器检查建图/导航布局、定制菜单、测试 PCD 导入与清除、主视图框选预览及取消、循环参数和单点互斥。构建仍有既有大分包警告。
+- 限制：未连接真实机器人验证导航取消确认、TF 地图中心与 ROS 现场数据；Android 实机和长时点云性能尚未验证。未提交、推送或安装发行包。
+
+## 2026-09-23 Super-LIO 实时建图、射线栅格与点云编辑
+
+- 目标：只读分析 G:/ros_proj/ros_loc_nav 的 Super-LIO，在本项目实现通用可配置建图显示、点云处理与导航地图导出；未修改、编译或启动外部项目。
+- 文件：frontend/src/components/{MappingWorkspace,MappingSelection,Nav3DViewer}.vue、pages/NavigationWorkspace.vue、composables/useMapping.ts、lib/mapping/{model,cloud,grid,export,mapping.worker}.ts、lib/scene/mappingLayer.ts、platform/mobile.css；frontend/tests/mapping{.test.mjs,-mock.cjs,-preview.html}；docs/MAPPING_WORKSPACE.md、项目地图与本日志。
+- 实现：替换原演示流程为显式话题订阅；默认 raw_cloud_world 逐帧累计、raw_path、raw_odom 和 world。配置只保存在平台，不写回 ROS。同步位姿和 LiDAR 偏移驱动三态射线栅格；无同步不清空，完整地图替换不冒充逐帧观测。后台执行多算法滤波、三维范围与正交圈选，预览/应用/八步撤销。导出 XYZ PCD、PGM/YAML、路径 CSV 与元数据 JSON。四分类单面板、全图取景、收起、低高度滚动，保留定位导航已有结构。
+- 已确认：源码 global_map 是重定位加载图发布入口；当前 save_map=false；本页面不启停 ROS、不录制/解析 rosbag、不自动部署地图。
+- 验证：vue-tsc、生产构建、建图算法及编码回归、导航任务/执行协议回归通过。浏览器使用仅本机 9199 合成数据验证累积/轨迹、体素/SOR预览及撤销、射线三态统计；检查1152×666、390×844手机预设、800×360低高度及收起按钮，控制栏不重叠且正文可滚动。构建有既有大分包警告。
+- 限制：真机 ROS、Nav2 加载、百万点/长时性能、Android文件保存尚未验证；内嵌浏览器下载完成事件未返回，编码有单测，下载落盘需目标浏览器验收。前端仅XYZ、限点/丢帧，不替代完整录包；滤波不改写射线证据，PGM不保证地形可通行。没有提交、推送或打包发行。
+
 ## 2026-09-21：取消初始化定位点云历史帧回退
 
 - 目标：避免 ROS 节点停止发布后，初始化定位仍使用主视图最后收到的旧点云帧。
@@ -403,3 +501,83 @@
 ## 2026-09-22 提交当前修改并推送
 - 用户要求 push；提交范围为 Android 交互适配、布局预设、Windows 编译发行与端口避让、测试和文档。项目地图已同步，沿用上轮通过的构建及发行验证，本次差异检查通过。
 - 目标为 origin/ROS_PLATFROM；release/、build/ 等产物保持忽略，不上传安装包。不改写远端历史。
+
+## 2026-10-09 定位右侧自定义指令
+
+- 目标：增加与既有右侧工具一致的自定义按钮列表，用于测试场景固定 ROS 指令。
+- 文件：`frontend/src/pages/NavigationWorkspace.vue`、`components/CustomCommandPanel.vue`、`composables/useCustomCommands.ts`、`lib/customCommands.ts`、`platform/mobile.css`、`tests/custom-commands.test.mjs`；`docs/NAVIGATION_TASKS.md`、项目地图和任务记录。
+- 变更：右侧第三个工具互斥开合；列表搜索、增删改、鼠标/触屏手柄跟随拖拽占位排序、键盘方向键排序；定义本地持久化，配置表单复用平台下拉样式。配置 ROS 2 话题发布或服务调用，保存前校验目标/类型/JSON；只在明确点击且真实连接可用时执行，不自动重放。
+- 验证：前端 `npm run typecheck`、`npm run build`、`node tests/custom-commands.test.mjs` 通过；未向真实机器人发送指令。
+- 限制：尚未在目标设备和浏览器上验证拖拽手感或 rosbridge 实际收发；话题发布无执行回执，普通浏览器配置不跨设备同步。构建仍有既有大分包警告。
+
+## 2026-10-10 Jetson 常驻 9090 转发
+
+- 目标：保留 Ubuntu 单实例 rosbridge，为前端恢复 `ws://10.10.15.3:9090` 常驻入口。
+- 文件：新增 `scripts/rosbridge-forward.service`，更新项目地图和任务记录；Jetson 安装同名 systemd 单元，停用其原本已启用但未运行的本机 `rosbridge.service`。
+- 变更：Jetson `10.10.15.3:9090` 经已有 SSH 密钥转发到 Ubuntu `192.168.123.98` 的 `127.0.0.1:9090`；新服务开机启动并在断线后重试，原 `9020/9021` 隧道配置未改。
+- 验证：Jetson 新服务 active/enabled 且监听指定地址；Windows 到 Jetson 的 WebSocket 握手返回 HTTP 101；`9020/9021` 仍返回 HTTP 200。
+- 限制：未重启设备验证开机恢复，也未发送 ROS 消息或验证前端实际订阅；本次未提交或推送。
+
+## 2026-10-10 自定义指令改为远程命令执行
+
+- 目标：完整输入 ROS/Shell 命令；单次和持续命令分别显示远端输出，持续命令在原列表项中独立中断，页面断链中断前台会话。
+- 文件：`backend/app/api/remote_commands.py`、`backend/app/main.py`、依赖清单；`frontend/src/lib/customCommands.ts`、`composables/useCustomCommands.ts`、`components/CustomCommandPanel.vue`、`pages/NavigationWorkspace.vue`、`vite.config.ts`；`scripts/build_dist.ps1`、`docs/NAVIGATION_TASKS.md`、`docs/WINDOWS_DISTRIBUTION.md`、项目地图和测试。
+- 变更：每按钮独立 SSH PTY 与 WebSocket，输出/退出码/交互输入留在列表项；2 秒页面心跳、8 秒失联中断，无正常运行时长上限。SSH 主机/用户/端口/环境前缀可配置，密码仅在页面内存，主机指纹须已确认；旧按钮在读取时迁移为 CLI 命令。
+- 验证：前端类型检查、构建、自定义指令测试和后端单测通过；在 Jetson 用无害 `printf` 和 `sleep` 实测了输出、选中中断和 WebSocket 断开后的前台进程退出。
+- 限制：尚未在完整页面上人工验收；未重新打包 Windows 发行版；目标机 ROS 命令和 sudo 命令未执行验证。后台脱离会话的进程及已重启服务不会由页面撤销。本次未提交或推送。
+
+## 2026-10-10 共用 ROS/SSH 设备地址与平台设置
+
+- 目标：移除自定义指令内的重复 SSH 地址配置，平台设置只填写一次设备地址；ROS/SSH 各配端口，并支持多行远程环境初始化和受保护的局域网远程命令。
+- 文件：`frontend/src/pages/NavigationWorkspace.vue`、`components/CustomCommandPanel.vue`、`composables/useCustomCommands.ts`、新增 `lib/ros/endpointSettings.ts` 及对应前端测试；`backend/app/api/remote_commands.py`、`tests/test_remote_commands.py`；导航/Windows 文档、项目地图和本记录。
+- 变更：旧完整 ROS URL 拆分后在新表单展示，仍按原格式保存；SSH 目标从该 URL 提取主机，多行初始化按 Bash 脚本顺序运行并在失败时停止。密码和局域网令牌仅留页面内存。局域网命令要求同源 HTTPS/WSS 及服务端环境变量 `ROS_PLATFORM_REMOTE_COMMAND_TOKEN`，普通 HTTP/WS 不执行。
+- 验证：前端类型检查、生产构建、端点与命令单测、后端单测通过。尚未配置 HTTPS 反向代理或做局域网端到端验证；未重新构建 Windows 发行包，未在真实设备上执行指令。本次未提交或推送。
+
+## 2026-10-10 自定义指令终端交互收拢
+
+- 目标：将远程交互输入合并到黑色输出框，并在连接失败或断开后隐藏终端框。
+- 文件：`frontend/src/components/CustomCommandPanel.vue`、`frontend/src/composables/useCustomCommands.ts`、本记录。
+- 变更：输入行使用终端内深色样式，仅 SSH 会话进入运行态才显示；WebSocket/SSH 报错、意外断开或主动中断后关闭终端区域并清除尚未发送的输入，列表项仍保留状态提示。正常退出的命令保留输出供查看。
+- 验证：前端类型检查、生产构建、自定义指令测试及差异检查通过。尚未在真实浏览器和目标机上做交互视觉验收；本次未提交或推送。
+
+## 2026-10-10 自定义指令终端折叠
+
+- 目标：允许逐条收起完成后的终端输出，避免列表长期被日志占满。
+- 文件：`frontend/src/components/CustomCommandPanel.vue`、本记录。
+- 变更：黑色终端框右上角增加收起/展开按钮；折叠后保留紧凑标题栏，日志和交互输入暂时隐藏但不清空、不影响仍在运行的命令；再次执行同一按钮时自动展开新会话。
+- 验证：前端类型检查、生产构建、自定义指令测试及差异检查通过。尚未在真实浏览器检查窄屏点击区域；本次未提交或推送。
+
+## 2026-10-12 导航规划失败后保留目标控制
+
+- 目标：修复导航端仍报告目标活动或待处理时，前端因规划失败禁用暂停、取消按钮的问题。
+- 文件：`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/tests/ros-navigation-transport.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：同编号规划失败只有在导航端目标与请求标志均释放后才结束任务；仍被占用时显示未知状态并允许暂停/取消，控制继续受同编号、同连接、控制权及上下文时效约束。定位暂停、人工暂停仍按原状态显示。
+- 验证：ROS 导航协议测试、执行器测试、前端类型检查、生产构建通过；差异检查通过。尚未在真实机器人上验证规划失败后的 SCAN 控制响应，刷新页面仍不恢复历史执行会话。
+
+## 2026-10-12 导航残留目标显式接管
+
+- 目标：修复页面已失去本地任务会话时，导航端残留规划失败目标导致暂停/取消仍置灰。
+- 文件：`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/composables/useTaskNavigation.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/tests/ros-navigation-transport.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：对当前连接、新鲜状态中带编号的规划失败残留目标开放暂停/取消确认框；发送前重新核对编号、连接周期和控制租约，只接受相应暂停或取消回执。页面不恢复旧任务队列，也不自动控制残留目标。
+- 验证：ROS 协议测试、前端类型检查、生产构建通过。尚未在实机上验证 SCAN 对残留目标控制的应答；跨设备控制仍需导航端仲裁，本次未提交或推送。
+
+## 2026-10-12 导航任务改为机器级取消
+
+- 目标：让底部取消操作只针对当前 ROS 连接机器，不再依赖前端任务编号或本地执行会话。
+- 文件：`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/composables/useTaskNavigation.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/tests/ros-navigation-transport.test.mjs`、`frontend/tests/navigation-ros-workflow.test.cjs`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：经页面确认后发送无编号 `{"command":"cancel"}`；本地任务队列立即停止推进，收到同连接的新 canceled 回执才显示成功，断链/超时显示结果未知。暂停/继续及运行中点位替换仍使用编号约束。按目标机 dispatcher 和预转向门控源码核对了无编号取消语义，未改目标机项目。
+- 验证：ROS 协议测试、前端类型检查、生产构建通过。浏览器端到端脚本已更新，但本机缺少 Playwright，尚未运行；实机取消响应尚未验证，本次未提交或推送。
+
+## 2026-10-12 机器级取消后恢复任务下发
+
+- 目标：修复导航端显示已取消、前端却仍禁止启动新任务的问题。
+- 文件：`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/tests/ros-navigation-transport.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：机器级取消收到当前连接的新 canceled 终态后，除确认取消回执外同步结束本地 active 目标，释放任务下发锁；确认取消时清理临时单点导航的场景标记；新增取消后立即重新下发同一任务的回归测试。
+- 验证：协议回归测试、前端类型检查和生产构建通过。尚未在实机验证取消与重新下发，本次未提交或推送。
+
+## 2026-10-12 导航任务点到点指令与等待
+
+- 目标：为每个导航任务点配置到达后的自定义命令和完成后等待时长，确认命令成功且计时结束才继续下一点。
+- 文件：`frontend/src/lib/navigationTasks.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/composables/useCustomCommands.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/src/pages/NavigationWorkspace.vue`、对应导航任务测试、`docs/NAVIGATION_TASKS.md` 和项目地图。
+- 变更：旧版任务兼容默认空命令/零等待；点位编辑支持套用已保存指令或输入完整命令及 0～3600 秒等待。独立 SSH 会话以退出码 0 确认，失败或断链停止队列；取消中断点位命令，等待阶段可暂停/继续。
+- 验证：导航任务协议与执行器测试、类型检查、生产构建通过。尚未在目标机验证 SSH 命令回执与真实导航到点协同；大段命令和持续命令需现场验证，本次未提交或推送。

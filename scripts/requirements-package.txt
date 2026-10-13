@@ -1,8 +1,11 @@
 # 功能说明：Windows x64 Python 3.12 发行构建的固定工具链与运行依赖。
 annotated-doc==0.0.5
 annotated-types==0.8.0
+asyncssh==2.24.0
 anyio==4.15.1
+cffi==2.1.1
 click==8.5.0
+cryptography==50.0.2
 fastapi==0.141.1
 h11==0.16.0
 httptools==0.8.0
@@ -16,6 +19,7 @@ pydantic_core==2.46.5
 pystray==0.19.5
 python-dotenv==1.2.3
 PyYAML==6.0.3
+pycparser==3.11
 six==1.17.0
 starlette==1.6.0
 typing-inspection==0.4.4

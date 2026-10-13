@@ -30,14 +30,25 @@ const encode = (tasks) => JSON.stringify({ version: 1, tasks });
 assert.deepEqual(parseTasks(encode([task])), [
   {
     ...task,
-    points: task.points.map((point) => ({ ...point, roll: 0, pitch: 0 })),
+    repeatCount: 1,
+    loopIntervalSeconds: 0,
+    points: task.points.map((point) => ({ ...point, roll: 0, pitch: 0, arrivalCommand: "", waitAfterCommandSeconds: 0 })),
   },
 ]);
 const tilted = {
   ...task,
   points: task.points.map((point) => ({ ...point, roll: 0.3, pitch: -0.2 })),
 };
-assert.deepEqual(parseTasks(encode([tilted])), [tilted]);
+assert.deepEqual(parseTasks(encode([tilted])), [{ ...tilted, repeatCount: 1, loopIntervalSeconds: 0,
+  points: tilted.points.map(point => ({ ...point, arrivalCommand: "", waitAfterCommandSeconds: 0 })) }]);
+const withAction = { ...task, points: [{ ...task.points[0], arrivalCommand: "ros2 topic pub --once /test std_msgs/msg/String '{data: ok}'", waitAfterCommandSeconds: 1.5 }] };
+assert.equal(parseTasks(encode([withAction]))[0].points[0].arrivalCommand, withAction.points[0].arrivalCommand);
+assert.throws(() => parseTasks(encode([{ ...task, points: [{ ...task.points[0], waitAfterCommandSeconds: -1 }] }])));
+assert.throws(() => parseTasks(encode([{ ...task, points: [{ ...task.points[0], waitAfterCommandSeconds: 3601 }] }])));
+assert.throws(() => parseTasks(encode([{ ...task, points: [{ ...task.points[0], arrivalCommand: 42 }] }])));
+assert.equal(parseTasks(encode([{ ...task, repeatCount: 3, loopIntervalSeconds: 12 }]))[0].repeatCount, 3);
+assert.throws(() => parseTasks(encode([{ ...task, repeatCount: 0 }])));
+assert.throws(() => parseTasks(encode([{ ...task, loopIntervalSeconds: -1 }])));
 assert.throws(() =>
   parseTasks(
     encode([{ ...task, points: [{ ...task.points[0], roll: null }] }]),

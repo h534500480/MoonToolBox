@@ -32,41 +32,38 @@ export function usePlatformTelemetry(
         disposed = true;
         adapter.disconnect();
       });
-      void adapter
-        .connect()
-        .then(() => {
-          if (disposed) return;
-          adapter.subscribe(
-            "/battery",
-            "sensor_msgs/BatteryState",
-            (m) => {
-              const value = Number(m.percentage);
-              battery.value =
-                Number.isFinite(value) && value >= 0
-                  ? Math.min(100, value <= 1 ? value * 100 : value)
-                  : null;
-              batteryAt = Date.now();
-            },
-            { throttleRateMs: 1000, queueLength: 1 },
-          );
-          adapter.subscribe(
-            "/odometry/filtered",
-            "nav_msgs/Odometry",
-            (m) => {
-              const v = m.twist?.twist?.linear ?? m.twist?.linear;
-              speed.value =
-                v && Number.isFinite(v.x) && Number.isFinite(v.y)
-                  ? Math.hypot(v.x, v.y)
-                  : null;
-              speedAt = Date.now();
-            },
-            { throttleRateMs: 200, queueLength: 1 },
-          );
-        })
-        .catch(() => {
-          battery.value = null;
-          speed.value = null;
-        });
+      // 提前登记，首次连接失败后的自动重连也会恢复遥测话题。
+      adapter.subscribe(
+        "/battery",
+        "sensor_msgs/BatteryState",
+        (m) => {
+          const value = Number(m.percentage);
+          battery.value =
+            Number.isFinite(value) && value >= 0
+              ? Math.min(100, value <= 1 ? value * 100 : value)
+              : null;
+          batteryAt = Date.now();
+        },
+        { throttleRateMs: 1000, queueLength: 1 },
+      );
+      adapter.subscribe(
+        "/odometry/filtered",
+        "nav_msgs/Odometry",
+        (m) => {
+          const v = m.twist?.twist?.linear ?? m.twist?.linear;
+          speed.value =
+            v && Number.isFinite(v.x) && Number.isFinite(v.y)
+              ? Math.hypot(v.x, v.y)
+              : null;
+          speedAt = Date.now();
+        },
+        { throttleRateMs: 200, queueLength: 1 },
+      );
+      void adapter.connect().catch(() => {
+        if (disposed) return;
+        battery.value = null;
+        speed.value = null;
+      });
     },
     { immediate: true },
   );

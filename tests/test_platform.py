@@ -60,7 +60,7 @@ class PlatformIntegrationTest(unittest.TestCase):
         return result
 
     def test_four_modules_and_routes(self):
-        self.assertEqual({t['key'] for t in self.get('/api/tools')}, {'pcd_map','pcd_tile','global_relocalization_candidates','ros_nav_test'})
+        self.assertEqual({t['key'] for t in self.get('/api/tools')}, {'pcd_map','pcd_tile','global_relocalization_candidates','ros_nav_test','imu_calibration'})
         for path in ['/', '/tools/pcd-map', '/tools/pcd-tile', '/tools/global-relocalization']:
             with urlopen(self.url+path) as response:
                 self.assertIn(b'<div id="app">', response.read())
@@ -91,6 +91,45 @@ class PlatformIntegrationTest(unittest.TestCase):
         self.assertTrue(result)
         hit = self.get('/api/tools/ros_nav_test/offline-map-raycast', {'origin':[0,0,3], 'direction':[0,0,-1]})
         self.assertTrue(hit.get('hit'), hit)
+
+    def test_large_cloud_edit_api_preserves_original(self):
+        upload = Request(self.url + '/api/mapping/offline/import', data=self.pcd.read_bytes(),
+                         headers={'Content-Type': 'application/octet-stream'}, method='POST')
+        with urlopen(upload, timeout=90) as response:
+            session = response.headers['X-Mapping-Session']
+            original = json.loads(response.headers['X-Mapping-Meta'])['point_count']
+            self.assertEqual(len(response.read()) % 12, 0)
+        display = {'budget': 1000, 'camera': [0, 0, 0], 'radius': 0, 'nearShare': .75}
+        spec = {'kind': 'box', 'min': [-1, -1, -1], 'max': [1, 1, 1], 'inside': True}
+        try:
+            request = Request(self.url + f'/api/mapping/offline/{session}/preview',
+                              data=json.dumps({'spec': spec, 'display': display}).encode(),
+                              headers={'Content-Type': 'application/json'}, method='POST')
+            with urlopen(request, timeout=90) as response:
+                preview_count = json.loads(response.headers['X-Mapping-Meta'])['point_count']
+                self.assertLess(preview_count, original)
+            with urlopen(self.url + f'/api/mapping/offline/{session}/download', timeout=90) as response:
+                self.assertIn(b'POINTS', response.read(200))
+            request = Request(self.url + f'/api/mapping/offline/{session}/edit',
+                              data=json.dumps({'action': 'discard', 'display': display}).encode(),
+                              headers={'Content-Type': 'application/json'}, method='POST')
+            with urlopen(request, timeout=90) as response:
+                self.assertEqual(json.loads(response.headers['X-Mapping-Meta'])['point_count'], original)
+            for neighbor_spec in ({'kind': 'sor', 'neighbors': 8, 'sigma': 1},
+                                  {'kind': 'radius', 'neighbors': 2, 'radius': .3}):
+                request = Request(self.url + f'/api/mapping/offline/{session}/preview',
+                                  data=json.dumps({'spec': neighbor_spec, 'display': display}).encode(),
+                                  headers={'Content-Type': 'application/json'}, method='POST')
+                with urlopen(request, timeout=90) as response:
+                    metadata = json.loads(response.headers['X-Mapping-Meta'])
+                    self.assertLessEqual(metadata['point_count'], original)
+                    self.assertEqual(len(response.read()) % 12, 0)
+                request = Request(self.url + f'/api/mapping/offline/{session}/edit',
+                                  data=json.dumps({'action': 'discard', 'display': display}).encode(),
+                                  headers={'Content-Type': 'application/json'}, method='POST')
+                urlopen(request, timeout=90).close()
+        finally:
+            urlopen(Request(self.url + f'/api/mapping/offline/{session}', method='DELETE'), timeout=90).close()
 
 
 if __name__ == '__main__':

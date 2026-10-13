@@ -154,6 +154,8 @@ const adapterState = ref("未连接");
 const isAdapterConnected = ref(false);
 let adapter: ReturnType<typeof createSharedRosLiveAdapter> | null = null;
 let reconnectTimer: number | undefined;
+let disposed = false;
+let connectionGeneration = 0;
 const unsubscribeMap = new Map<string, () => void>();
 const pointCloudThrottleTimeMap = new Map<string, number>();
 const panelLastArrivalTimeMap = new Map<string, number>();
@@ -221,7 +223,6 @@ function buildSharedRosConfig(): RosLiveConfig {
     autoReconnect: true,
     reconnectBaseDelayMs: 3000,
     reconnectMaxDelayMs: 30000,
-    reconnectMaxAttempts: 4,
     sharedKey: `ros-nav-test:${props.provider}:${props.url}:${props.timeoutMs}`,
     adapterName: "ROS 测试工作台共享连接",
   };
@@ -1771,6 +1772,8 @@ function subscribeActivePanels() {
 }
 
 async function reconnect() {
+  if (disposed) return;
+  const generation = ++connectionGeneration;
   reconnectTimer = undefined;
   unsubscribeMap.forEach((unsubscribe) => unsubscribe());
   unsubscribeMap.clear();
@@ -1784,6 +1787,7 @@ async function reconnect() {
     ...buildSharedRosConfig(),
     adapterName: panelShellName(),
     onStatusChange: (snapshot) => {
+      if (disposed || generation !== connectionGeneration) return;
       isAdapterConnected.value = snapshot.connected;
       adapterState.value = snapshot.message;
       if (!snapshot.connected) {
@@ -1792,6 +1796,7 @@ async function reconnect() {
       subscribeActivePanels();
     },
     onError: (event) => {
+      if (disposed || generation !== connectionGeneration) return;
       emitRosLog(
         event.recoverable ? "warning" : "error",
         `${panelShellName()}连接异常，影响窗口: ${activePanelLabels()}。原因: ${event.message}${event.detail ? ` (${event.detail})` : ""}`,
@@ -1810,6 +1815,7 @@ async function reconnect() {
 
   try {
     await adapter.connect();
+    if (disposed || generation !== connectionGeneration) return;
     const snapshot = adapter.getConnectionSnapshot();
     isAdapterConnected.value = snapshot.connected;
     adapterState.value = snapshot.message;
@@ -1819,6 +1825,7 @@ async function reconnect() {
       `${panelShellName()}连接成功，当前活动窗口: ${activePanelLabels()}`,
     );
   } catch (error) {
+    if (disposed || generation !== connectionGeneration) return;
     isAdapterConnected.value = false;
     adapterState.value = (error as Error).message;
     emitRosLog(
@@ -1946,6 +1953,8 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  disposed = true;
+  connectionGeneration++;
   if (reconnectTimer) {
     window.clearTimeout(reconnectTimer);
     reconnectTimer = undefined;
