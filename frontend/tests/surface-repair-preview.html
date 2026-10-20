@@ -1,0 +1,41 @@
+<!-- 功能说明：离线地表修补隔离验收页，复用正式建图面板和主视图，不连接 ROS。 -->
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>地表修补验收</title>
+<div id="app"></div>
+<script type="module">
+import { createApp, ref, reactive, h } from "vue";
+import MappingWorkspace from "../src/components/MappingWorkspace.vue";
+import Nav3DViewer from "../src/components/Nav3DViewer.vue";
+import { useMapping } from "../src/composables/useMapping.ts";
+import "../src/styles.css";
+createApp({ setup() {
+  const mapping = reactive(useMapping(ref(false), {}));
+  const panel = ref(), viewer = ref(), active = ref(false), pointMode = ref(false), referenceMode = ref(false), vertices = ref(0), focus = ref(0);
+  window.repairQA = { mapping, panel, viewer, focus, selectCloud(points) { panel.value.acceptCloudSelection(points); active.value = false; } };
+  return () => h("main", { class: "navigation-workspace" }, [
+    h("div", { class: "scene-fill" }, [h(Nav3DViewer, {
+      ref: viewer, provider: "rosbridge", url: "", timeoutMs: 8000, fixedFrame: mapping.config.frame,
+      displays: [], connectionEnabled: false, mappingVisual: mapping.visual, mappingCropActive: active.value,
+      mappingCropPointMode: pointMode.value,
+      mappingCropReferenceMode: referenceMode.value,
+      mappingFocusToken: focus.value,
+      onMappingCrop: spec => { panel.value.acceptCrop(spec); active.value = false; },
+      onMappingCloudPolygon: points => { panel.value.acceptCloudSelection(points); active.value = false; },
+      onMappingPointMiss: () => panel.value.reportPointMiss(),
+      onMappingCropVertices: count => { vertices.value = count; },
+    })]),
+    h(MappingWorkspace, { ref: panel, active: true, controller: mapping, cropActive: active.value, cropPointMode: pointMode.value,
+      cropReferenceMode: referenceMode.value,
+      cropVertices: vertices.value,
+      onCrop: (value, _inside, picking, reference) => { active.value = value; pointMode.value = Boolean(value && picking); referenceMode.value = Boolean(value && reference); vertices.value = 0; },
+      onCropFinish: () => viewer.value.completeMappingCrop(),
+      onCropUndo: () => viewer.value.undoMappingCropVertex(),
+      onFocus: () => { focus.value++; },
+    }),
+  ]);
+} }).mount("#app");
+</script>
+</html>

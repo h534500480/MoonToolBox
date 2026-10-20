@@ -17,14 +17,10 @@ const runnerCode = (
   )
 ).replace(/from ["']\.\/navigationTasks["']/, `from '${tasks}'`);
 const { NavigationRunner } = await import(compile(runnerCode));
-const { RosNavigationTransport } = await import(
-  compile(
-    await readFile(
-      new URL("../src/lib/rosNavigationTransport.ts", import.meta.url),
-      "utf8",
-    ),
-  )
-);
+const pctStatusModule = compile(await readFile(new URL("../src/lib/pctNavigationStatus.ts", import.meta.url), "utf8"));
+const transportSource = (await readFile(new URL("../src/lib/rosNavigationTransport.ts", import.meta.url), "utf8"))
+  .replace(/from ["']\.\/pctNavigationStatus["']/, `from '${pctStatusModule}'`);
+const { RosNavigationTransport } = await import(compile(transportSource));
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const goalContext = (id, result = "path_ready", extra = {}) => ({
   request_planid: id,
@@ -423,6 +419,79 @@ for (const command of ["pause", "cancel"]) {
     1,
   );
   h.dispose();
+}
+{
+  const listeners = new Map(), sent = [];
+  const adapter = {
+    getConnectionSnapshot: () => ({ connected: true }),
+    subscribe: (topic, _type, callback) => { listeners.set(topic, callback); return () => listeners.delete(topic); },
+    publish: (topic, _type, payload) => sent.push({ topic, data: JSON.parse(payload.data) }),
+  };
+  const transport = new RosNavigationTransport(() => {}, Date.now, { freshnessMs: 3000, acknowledgementMs: 40 });
+  transport.setProtocol("pct");
+  transport.bind(adapter, "robot-pct");
+  const status = (code, id = "", changes = {}, outer = {}) => {
+    const goal = { request_planid: id, last_result: code === 6 ? "reached" : code === 8 ? "canceled" : "executing",
+      request_completed: code === 6, goal_active: code === 3, request_sent: code === 3,
+      paused_by_user: false, paused_by_localization: false, paused_by_obstacle: false, recovery_active: false, ...changes };
+    listeners.get("/nav_status")({ data: JSON.stringify({ source: "nav_path_dispatcher", code,
+      state: ({ 1: "READY", 3: "NAVIGATING", 6: "GOAL_REACHED", 7: "FAILED", 8: "CANCELED", 14: "PAUSED" })[code] || "BLOCKED",
+      nav_ready: true, goal_context: goal, ...outer }) });
+  };
+  listeners.get("/nav_ndt_status")({ data: 1 });
+  status(1, "", { last_result: "idle" });
+  assert.equal(transport.available, true);
+  const runner = new NavigationRunner(transport, () => {});
+  const task = { id: "pct-task", name: "PCT", planner: "pct", frame: "map", createdAt: new Date().toISOString(),
+    points: [{ id: "a", name: "一", x: 1, y: 2, z: -0.36581873893737793, yaw: 0, heightReference: "ground" },
+      { id: "b", name: "二", x: 2, y: 3, z: 0.13418126106262207, yaw: 0, heightReference: "body" }] };
+  const invalid = await transport.sendGoal({ runId: "invalid", goalId: "invalid", taskId: task.id,
+    frame: "map", index: 0, point: { ...task.points[0], heightNeedsReview: true } });
+  assert.equal(invalid.ok, false, "未经核对的地面回退点不得发布");
+  assert.equal(sent.length, 0);
+  const starting = runner.start(task);
+  await tick();
+  const first = sent.find(item => item.topic === "/nav_goal_request");
+  assert.equal(first.data.pose.z, -0.36581873893737793);
+  assert.equal(first.data.pose.height_reference, "ground");
+  assert.equal(first.data.context.point_index, 1);
+  status(3, first.data.request_planid);
+  await starting;
+  status(6, first.data.request_planid, {}, { nav_ready: false });
+  await tick();
+  assert.equal(runner.state.status, "awaiting_ready");
+  assert.equal(sent.filter(item => item.topic === "/nav_goal_request").length, 1);
+  status(1, "", { last_result: "idle" });
+  await tick();
+  const requests = sent.filter(item => item.topic === "/nav_goal_request");
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].data.pose.z, 0.13418126106262207);
+  assert.equal(requests[1].data.pose.height_reference, "body");
+  assert.notEqual(requests[0].data.request_planid, requests[1].data.request_planid);
+  status(3, requests[1].data.request_planid);
+  status(6, requests[1].data.request_planid);
+  await tick();
+  assert.equal(runner.state.status, "completed");
+  status(1, "", { last_result: "idle" });
+  const again = runner.start(task);
+  await tick();
+  const currentId = sent.filter(item => item.topic === "/nav_goal_request").at(-1).data.request_planid;
+  status(3, currentId);
+  await again;
+  const pausing = runner.control("pause");
+  assert.equal(sent.at(-1).topic, "/nav_goal_control");
+  status(14, currentId, { paused_by_user: true, goal_active: true, request_sent: true, last_result: "paused" });
+  await pausing;
+  assert.equal(runner.state.status, "paused");
+  const resuming = runner.control("resume");
+  status(3, currentId);
+  await resuming;
+  assert.equal(runner.state.status, "running");
+  const cancelling = runner.cancelMachineGoal();
+  status(8);
+  assert.equal((await cancelling).ok, true);
+  assert.equal(runner.state.status, "cancelled");
+  runner.dispose(); transport.dispose();
 }
 console.log(
   "ROS navigation protocol tests passed: correlation, acceptance, completion, sequential dispatch, recovery, localization, machine-wide cancel, stale status, pause/resume/cancel, timeout and foreign goal protection.",

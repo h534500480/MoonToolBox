@@ -1,6 +1,6 @@
 <!-- 功能说明：建图工作台按接入、图层、点云编辑和导航地图分类；实时任务与冻结快照分离。 -->
 <script setup lang="ts">
-import { ref, reactive, computed, type UnwrapNestedRefs } from "vue";
+import { ref, reactive, computed, watch, type UnwrapNestedRefs } from "vue";
 import {
   ChevronLeft,
   ChevronRight,
@@ -16,16 +16,29 @@ import type { MappingController } from "../composables/useMapping";
 import type { FilterSpec, Vec3 } from "../lib/mapping/model";
 import PlatformSelect from "./PlatformSelect.vue";
 import RasterMapEditor from "./RasterMapEditor.vue";
+import SurfaceRepairPanel from "./SurfaceRepairPanel.vue";
 import type { RasterVisualState } from "../lib/mapping/rasterMap";
 const props = defineProps<{
   active: boolean;
   controller: UnwrapNestedRefs<MappingController>;
   cropActive: boolean;
+  cropPointMode: boolean;
+  cropReferenceMode: boolean;
   cropVertices: number;
 }>();
-const emit = defineEmits<{ focus: []; crop: [active: boolean, inside: boolean]; cropFinish: []; cropUndo: []; rasterChange: [state: RasterVisualState] }>();
+const emit = defineEmits<{ focus: []; crop: [active: boolean, inside: boolean, pointMode?: boolean, referenceMode?: boolean]; cropFinish: []; cropUndo: []; rasterChange: [state: RasterVisualState] }>();
 const rasterEditor = ref<InstanceType<typeof RasterMapEditor>>();
-defineExpose({ paintRasterCell: (x: number, y: number) => rasterEditor.value?.paintCell(x, y),
+const surfaceRepair = ref<InstanceType<typeof SurfaceRepairPanel>>();
+function acceptCrop(spec: FilterSpec) {
+  if (!surfaceRepair.value?.acceptSelection(spec)) props.controller.preview(spec);
+}
+function acceptCloudSelection(points: number[][]) { surfaceRepair.value?.acceptCloudSelection(points); }
+function reportPointMiss() { surfaceRepair.value?.reportPointMiss(); }
+function moveRepairVertex(target: "boundary" | "exclusion", region: number, index: number, position: [number, number, number]) {
+  surfaceRepair.value?.moveVertex(target, region, index, position);
+}
+function cancelSurfaceSelection() { surfaceRepair.value?.cancelSelection(); }
+defineExpose({ acceptCrop, acceptCloudSelection, reportPointMiss, moveRepairVertex, paintRasterCell: (x: number, y: number) => rasterEditor.value?.paintCell(x, y),
   endRasterStroke: () => rasterEditor.value?.endStroke() });
 const m = computed(() => props.controller);
 const section = ref("source"),
@@ -41,9 +54,11 @@ const sections = [
   { id: "raster", name: "栅格编辑", icon: Map },
 ];
 function selectSection(id: string) {
-  if (id === "raster" && props.cropActive) emit("crop", false, true);
+  if (id !== section.value && props.cropActive) { cancelSurfaceSelection(); emit("crop", false, true); }
   section.value = id;
+  m.value.clipPanelOpen = id === "edit" && !collapsed.value && props.active;
 }
+watch(() => props.active, active => { m.value.clipPanelOpen = active && section.value === "edit" && !collapsed.value; });
 const filter = reactive({
   kind: "voxel",
   leaf: 0.2,
@@ -59,7 +74,7 @@ const editable = computed(
   () => m.value.hasSession && !m.value.running && !m.value.busy,
 );
 const gridCounts = computed(() => {
-  const cells = m.value.snapshot?.grid?.cells;
+  const cells = m.value.grid?.cells;
   if (!cells) return null;
   let free = 0,
     occupied = 0;
@@ -97,6 +112,10 @@ function preset(native = false) {
     odomTopic: prefix + "odom",
     frame: "world",
     cloudMode: "scan",
+    gridSource: native ? "local" : "topic",
+    gridTopic: "/superlio/mapping/occupancy_grid",
+    gridStatusTopic: "/superlio/mapping/grid_status",
+    gridFrame: "map",
   });
 }
 async function loadFile(e: Event) {
@@ -113,7 +132,7 @@ async function loadFile(e: Event) {
           <small>建图工作台</small
           ><strong>{{ sections.find((s) => s.id === section)?.name }}</strong>
         </div>
-        <button aria-label="收起建图面板" @click="collapsed = true">
+        <button aria-label="收起建图面板" @click="collapsed = true; m.clipPanelOpen = false">
           <ChevronLeft :size="14" />
         </button>
       </header>
@@ -170,11 +189,20 @@ async function loadFile(e: Event) {
                   { value: 'map', label: '完整地图 · 替换' },
                 ]" /></label
               >
+              <label>二维栅格来源<PlatformSelect v-model="m.config.gridSource" label="二维栅格来源" :disabled="locked" :options="[
+                { value: 'topic', label: '建图端权威地图 · 完整快照' },
+                { value: 'local', label: '浏览器射线累计 · 兼容其他算法' },
+              ]" /></label>
+              <template v-if="m.config.gridSource === 'topic'">
+                <label>栅格 Topic · OccupancyGrid<input v-model.trim="m.config.gridTopic" /></label>
+                <label>栅格状态 Topic · String<input v-model.trim="m.config.gridStatusTopic" /></label>
+                <label>栅格坐标系<input v-model.trim="m.config.gridFrame" /></label>
+              </template>
             </fieldset>
             <p>
-              独立建图使用 world；cloud_world 是单帧点云，默认自行累计，不是 global_map。PointCloud2 必须已在固定坐标系内；完整地图模式不参与射线清空。
+              三维 cloud_world 仍是 world 下的单帧点云，前端累计预览；独立 SuperLIO 的二维地图改由建图端发布 map 下的完整快照。其他算法可切回浏览器射线累计。
             </p>
-            <p>仅保留开始接收后的点云；中途打开无法补回此前扫描。重启建图节点后必须新建任务，不能把两轮 world 直接拼接。</p>
+            <p>中途打开可恢复建图端完整二维栅格，但三维点云只累计开始接收后的扫描。重启建图节点后必须新建任务，不能把两轮 world 直接拼接。</p>
           </details>
           <details>
             <summary>累计与同步</summary>
@@ -224,6 +252,7 @@ async function loadFile(e: Event) {
           </details>
           <details>
             <summary>导入离线点云</summary>
+            <label>单次视野点数保护上限<input v-model.number="m.display.budget" type="number" min="1000" max="5000000" step="1000" /></label>
             <input
               ref="fileInput"
               type="file"
@@ -236,28 +265,40 @@ async function loadFile(e: Event) {
             <button v-if="m.importing || m.imported" @click="m.reset(); fileInput && (fileInput.value = '')">
               {{ m.importing ? '取消导入' : '清除离线点云' }}
             </button>
+            <div v-if="m.offlineReady" class="mapping-display-loading">
+              <span>当前视野 {{ m.displayLoad.visibleCount.toLocaleString() }} 点 · 已显示 {{ m.displayLoad.shown.toLocaleString() }} 点</span>
+              <span>{{ m.displayLoad.paused ? '视野刷新已暂停，画面保留上一次加载结果' : m.displayLoad.scanning ? '正在扫描当前视野内的原始 PCD…' : '按相机视野完整加载，不自动降采样' }}</span>
+              <span v-if="m.displayLoad.overBudget" role="alert">当前视野超过 {{ m.displayLimit.toLocaleString() }} 点保护上限，未显示截断地图；请缩小视野或在确认设备性能后提高上限。</span>
+              <span v-else-if="m.displayLoad.visibleCount >= m.displayLimit * .8" role="alert">当前视野点数已接近保护上限，继续扩大视野可能导致渲染卡顿。</span>
+              <button v-if="m.displayLoad.paused" @click="m.resumeDisplayLoading">继续视野刷新</button>
+              <button v-else @click="m.pauseDisplayLoading">暂停视野刷新</button>
+            </div>
             <p>
-              大文件由本机 C++ 流式处理，浏览器只收取显示样本。后端支持 ASCII、binary；binary_compressed 小文件可回退浏览器（100 MB / 100 万点）。仅保留 XYZ；后端临时文件请在用完后清除。
+              大文件由本机 C++ 流式扫描，只返回当前视野内全部原始点；超上限会告警而不抽样。上限是用户设置的保护阈值，不能精确代表硬件能力。后端支持 ASCII、binary；binary_compressed 小文件可回退浏览器（100 MB / 100 万点）。仅保留 XYZ；后端临时文件请在用完后清除。
             </p>
           </details>
           <div class="mapping-notices">
             <template v-if="m.running">
               <span>{{ m.inputStatus.cloud }} · {{ m.inputStatus.odom }}</span>
               <span>{{ m.inputStatus.path }}</span>
+              <span>{{ m.inputStatus.grid }}</span>
             </template>
+            <span v-if="m.gridStatus">会话 {{ m.gridStatus.session_id }} · 栅格版本 {{ m.gridStatus.map_version }} · 建图端已接收 {{ m.gridStatus.accepted_scans }} 帧<span v-if="m.gridStatus.reset_count"> · 二维重置 {{ m.gridStatus.reset_count }} 次</span></span>
+            <span v-if="m.skippedGridSnapshots">主视图繁忙，跳过 {{ m.skippedGridSnapshots }} 次中间快照；下一次仍接收完整地图。</span>
+            <span v-if="m.gridStatus?.error" role="alert">建图端：{{ m.gridStatus.error }}</span>
             <span v-if="m.snapshot?.limited"
               >{{ m.offlineSession ? '实时预览已达点数上限；归档仍独立接收原始点。' : '已达累计点数上限，新体素未保留；导出地图不完整。' }}</span
             ><span v-if="m.dropped"
               >浏览器预览繁忙，跳过 {{ m.dropped }} 帧{{ m.offlineSession ? '；完整归档由独立订阅处理。' : '，导出结果可能不完整。' }}</span
-            ><span v-if="m.snapshot?.unsynced"
+            ><span v-if="m.config.gridSource === 'local' && m.snapshot?.unsynced"
               >{{ m.snapshot.unsynced }} 帧缺少同步位姿，未清空栅格。</span
-            ><span v-if="m.snapshot?.clipped"
+            ><span v-if="m.config.gridSource === 'local' && m.snapshot?.clipped"
               >{{ m.snapshot.clipped }} 条观测超出栅格边界。</span
             >
           </div>
         </template>
         <template v-if="section === 'layers'">
-          <button :disabled="!m.snapshot?.points.length" @click="emit('focus')">
+          <button :disabled="!m.snapshot?.points.length && !m.snapshot?.bounds" @click="emit('focus')">
             全图取景
           </button>
           <details open>
@@ -272,7 +313,7 @@ async function loadFile(e: Event) {
               ><span>建图位姿 · IMU 参考点</span
               ><input v-model="m.view.showPose" type="checkbox" /></label
             ><label
-              ><span>射线栅格</span
+              ><span>{{ m.config.gridSource === 'topic' ? '建图端二维栅格' : '浏览器射线栅格' }}</span
               ><input v-model="m.view.showGrid" type="checkbox" /></label
             ><label
               >点大小 m<input
@@ -286,23 +327,17 @@ async function loadFile(e: Event) {
             /></label>
           </details>
           <details open>
-            <summary>大点云显示预算</summary>
-            <label>最多显示点数<input v-model.number="m.display.budget" type="number" min="1000" max="300000" step="1000" /></label>
-            <label>按相机距离优先显示附近区域<input v-model="m.display.adaptive" type="checkbox" /></label>
-            <template v-if="m.display.adaptive">
-              <label>近区半径 / 相机距离<input v-model.number="m.display.nearRadiusFactor" type="number" min=".1" max="10" step=".1" /></label>
-              <label>近区点数比例<input v-model.number="m.display.nearShare" type="number" min="0" max="1" step=".05" /></label>
-            </template>
-            <p>相机停止移动后刷新预览；限制只作用于显示，不改变后端原始点或导出。大文件每次刷新需顺序扫描，低性能电脑建议降低显示预算。</p>
+            <summary>离线点云视野加载</summary>
+            <label>单次视野点数保护上限<input v-model.number="m.display.budget" type="number" min="1000" max="5000000" step="1000" /></label>
+            <p>相机停止移动后，后端扫描完整 PCD 并返回视野内全部原始点，不改变密度。达到上限时不显示不完整视图；可缩小视野或自行提高阈值。暂停仅冻结自动视野刷新，不影响原始 PCD、滤波、修补或导出。</p>
           </details>
-          <p>
-            灰色为未知，绿色为已观测空闲，深色为障碍。切换定位/导航后恢复原有图层。
-          </p>
+          <p>灰色为未知，绿色为已观测空闲，深色为障碍。大栅格只对主视图抽样，建图端保存的 PGM 保持原分辨率。切换定位/导航后恢复原有图层。</p>
           <div class="mapping-summary">
             <span>轨迹点数</span><strong>{{ m.path.length / 3 }}</strong>
           </div>
         </template>
         <template v-if="section === 'edit'">
+          <p>右侧“坐标裁剪”可按 X/Y/Z 隐藏点云。隐藏点不参与后续滤波、修补或主视图圈选，确认应用后仍保留原始点；重置裁剪即可重新显示。原始二维射线栅格不受影响。</p>
           <p>
             结束接收后编辑冻结快照。先预览，再应用；浏览器最多保留 8 步、后端大点云最多保留 3 步撤销。原始射线栅格独立保留。
           </p>
@@ -390,13 +425,15 @@ async function loadFile(e: Event) {
               { value: true, label: '保留区域内' },
               { value: false, label: '删除区域内' },
             ]" /></label>
-            <button :disabled="!editable || cropActive" @click="emit('crop', true, cropInside)">主视图圈选</button>
+            <button :disabled="!editable || cropActive" @click="cancelSurfaceSelection(); emit('crop', true, cropInside)">主视图圈选</button>
           </details>
         </template>
+        <SurfaceRepairPanel v-show="section === 'edit'" ref="surfaceRepair" :controller="controller" :crop-active="cropActive"
+          @select="target => emit('crop', true, true, true, target === 'reference')" />
         <template v-if="section === 'export'">
           <details open>
-            <summary>在线射线栅格</summary>
-            <fieldset :disabled="locked">
+            <summary>{{ m.config.gridSource === 'topic' ? '建图端权威栅格' : '浏览器射线栅格' }}</summary>
+            <fieldset v-if="m.config.gridSource === 'local'" :disabled="locked">
               <label
                 >生成栅格<input v-model="m.config.grid.enabled" type="checkbox"
               /></label>
@@ -446,13 +483,15 @@ async function loadFile(e: Event) {
                   max="100"
               /></label>
             </fieldset>
-            <p>
+            <p v-if="m.config.gridSource === 'local'">
               高度相对于固定坐标系，必须按现场地面高度调整。PGM
               是二维占据证据，不负责判定台阶、坡度或悬空可通行性。
             </p>
+            <p v-else>按建图端 OccupancyGrid 自带的宽高、分辨率和原点替换预览；此处不再配置固定 80×80 m 浏览器地图。正常停图后的权威 PGM/YAML 位于建图端会话目录。</p>
+            <p v-if="m.gridStatus">{{ m.gridStatus.state }} · {{ m.gridStatus.width }}×{{ m.gridStatus.height }} 格 · 已接收 {{ m.gridStatus.accepted_scans }} 帧</p>
             <div v-if="gridCounts" class="mapping-summary">
               <span
-                >空闲 {{ gridCounts.free }} · 障碍 {{ gridCounts.occupied
+                >{{ m.grid?.sampled ? '显示抽样 · ' : '' }}空闲 {{ gridCounts.free }} · 障碍 {{ gridCounts.occupied
                 }}<br />未知 {{ gridCounts.unknown }}</span
               >
             </div>
@@ -470,15 +509,14 @@ async function loadFile(e: Event) {
                   { key: 'json', label: '任务记录 JSON' },
                 ] as const"
                 :key="f.key"
-                :disabled="!editable || m.snapshot?.preview"
+                :disabled="!editable || m.snapshot?.preview || (m.config.gridSource === 'topic' && (f.key === 'pgm' || f.key === 'yaml'))"
                 @click="m.exportFile(f.key)"
               >
                 {{ f.label }}
               </button>
             </div>
             <p>
-              PGM 和同名 YAML 放在同一目录。PCD、PGM
-              与定位/导航须使用一致坐标原点；地图上线前检查高度带、边界、未知区和机器人尺寸。
+              {{ m.config.gridSource === 'topic' ? '建图端地图请从会话 map.yaml 与 raster 目录取完整版本；主视图可能抽样，不可导出为权威 PGM。' : 'PGM 和同名 YAML 放在同一目录。' }}PCD、PGM 与定位/导航须使用一致坐标原点；地图上线前检查高度带、边界、未知区和机器人尺寸。
             </p>
           </details>
         </template>
@@ -491,7 +529,7 @@ async function loadFile(e: Event) {
       v-if="collapsed"
       class="mapping-reopen glass"
       aria-label="展开建图面板"
-      @click="collapsed = false"
+      @click="collapsed = false; m.clipPanelOpen = active && section === 'edit'"
     >
       <ChevronRight :size="15" />建图
     </button>
@@ -510,10 +548,10 @@ async function loadFile(e: Event) {
       </button>
     </div>
     <div v-if="cropActive || m.snapshot?.preview" class="mapping-crop-confirm glass-strong">
-      <span>{{ cropActive ? `单击画区域 · ${cropVertices} 个顶点` : `预览 ${Math.floor((m.snapshot?.points.length || 0) / 3)} 点` }}</span>
+      <span>{{ cropActive ? `${cropReferenceMode ? '点击实测点作为参考' : cropPointMode ? '点击可见点云选边界' : '单击画区域'} · ${cropVertices} 个点` : `预览 ${Math.floor((m.snapshot?.points.length || 0) / 3)} 点` }}</span>
       <button v-if="cropActive" :disabled="cropVertices === 0" @click="emit('cropUndo')">撤销上一点</button>
-      <button v-if="cropActive" :disabled="cropVertices < 3" @click="emit('cropFinish')">完成选区</button>
-      <button v-if="cropActive" @click="emit('crop', false, cropInside)">取消裁剪</button>
+      <button v-if="cropActive" :disabled="cropVertices < (cropReferenceMode ? 1 : 3)" @click="emit('cropFinish')">{{ cropReferenceMode ? '完成选点' : '完成选区' }}</button>
+      <button v-if="cropActive" @click="cancelSurfaceSelection(); emit('crop', false, cropInside)">取消选区</button>
       <template v-else>
         <button :disabled="m.busy" @click="m.edit('apply')">确认应用</button>
         <button :disabled="m.busy" @click="m.edit('discard')">取消预览</button>
@@ -711,6 +749,17 @@ footer {
   border: 1px solid #c9c3b7;
   font-size: 11px;
 }
+.mapping-display-loading {
+  display: grid;
+  gap: 5px;
+  padding: 8px;
+  border: 1px solid #c9c3b780;
+  border-radius: 10px;
+  background: #ffffff50;
+  color: #696e66;
+  font-size: 11px;
+}
+.mapping-display-loading button { justify-self: start; }
 footer {
   max-height: 80px;
   overflow: auto;

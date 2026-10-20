@@ -1,6 +1,7 @@
 <!-- 功能说明：导航测试页三维主视图，负责把 ROS 常用话题渲染到统一 3D 窗口。 -->
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { X } from "@lucide/vue";
 import * as THREE from "three";
 import { createMappingLayer } from "../lib/scene/mappingLayer";
 import { createRasterLayer } from "../lib/scene/rasterLayer";
@@ -9,13 +10,15 @@ import type { MappingVisual } from "../lib/mapping/model";
 import type { FilterSpec } from "../lib/mapping/model";
 import { decodeCloud } from "../lib/mapping/cloud";
 import { createPlatformArena } from "../lib/scene/platformArena";
+import PlatformSelect from "./PlatformSelect.vue";
+import { createPctPreviewLayer, type PctDisplayMode, type PctClipBounds, type PctVisualSettings, type PctLayerVisibility } from "../lib/scene/pctPreviewLayer";
 import { platformState } from "../platform/ui";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { CombinedPoseControls } from "../lib/scene/combinedPoseControls";
 import { poseVisualScale } from "../lib/scene/poseVisualScale";
 import { routeInsertionYaw } from "../lib/navigationTasks";
 
-import { raycastRosNavOfflineMap } from "../api/client";
+import { queryPctMapCell, raycastRosNavOfflineMap, type PctMapPreview } from "../api/client";
 import type { NavViewerDisplay } from "../lib/ros/displayRegistry";
 import {
   createOfflineVoxelRender,
@@ -60,6 +63,12 @@ interface NavViewerExpose extends TaskScene {
     message: string;
   };
   clearOfflineMapPointCloud: () => void;
+  attachPctMapPreview: (preview: PctMapPreview, voxelBudget?: number) => void;
+  clearPctMapPreview: () => void;
+  setPctMapLayers: (visible: PctLayerVisibility) => void;
+  setPctMapDisplayMode: (mode: PctDisplayMode) => void;
+  setPctMapVisualSettings: (settings: PctVisualSettings) => void;
+  setClipTarget: (target: "offline" | "pct") => void;
   setOfflineMapDisplayMode: (mode: OfflineMapDisplayMode) => {
     ok: boolean;
     message: string;
@@ -90,6 +99,8 @@ const props = defineProps<{
   interactionMode?: "none" | "initialpose" | "navgoal" | "waypoint";
   taskPoints?: TaskPoint[];
   taskEditing?: boolean;
+  navigationProtocol?: "nav2" | "pct";
+  pctDisplayMode?: PctDisplayMode;
   reconnectToken?: number;
   initialPoseBaseHeightOffsetM?: number;
   initialPoseGroundNormalRadiusM?: number;
@@ -99,7 +110,13 @@ const props = defineProps<{
   rasterVisual?: RasterVisualState | null;
   mappingFocusToken?: number;
   mappingCropActive?: boolean;
+  mappingCropPointMode?: boolean;
+  mappingCropReferenceMode?: boolean;
   mappingCropInside?: boolean;
+  mappingClipBounds?: import("../lib/mapping/model").MappingClipBounds | null;
+  mappingClipOriginal?: import("../lib/mapping/model").MappingClipBounds | null;
+  mappingClipPanelOpen?: boolean;
+  mappingRepairEditable?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -108,11 +125,16 @@ const emit = defineEmits<{
   taskPointSelect: [point: TaskPoint];
   taskRouteInsert: [insertion: TaskRouteInsertion];
   mappingCrop: [spec: FilterSpec];
+  mappingCloudPolygon: [points: number[][]];
+  mappingPointMiss: [];
   mappingCropVertices: [count: number];
+  mappingClipChange: [bounds: import("../lib/mapping/model").MappingClipBounds];
+  mappingRepairVertexMove: [target: "boundary" | "exclusion", region: number, index: number, position: [number, number, number]];
   rasterPaint: [x: number, y: number];
   rasterStrokeEnd: [];
   viewOrientation: [quaternion: [number, number, number, number]];
-  mappingCamera: [position: [number, number, number], distance: number];
+  mappingCamera: [position: [number, number, number], distance: number, matrix: number[]];
+  pctDisplayModeChange: [mode: PctDisplayMode];
   interactionComplete: [
     payload: {
       mode: "initialpose" | "navgoal";
@@ -219,6 +241,7 @@ interface OfflineRenderEnvironmentTransition {
 const mountRef = ref<HTMLDivElement | null>(null);
 const connectionLabel = ref("未连接");
 const sceneStatus = ref("等待显示项");
+const pickWarning = ref("");
 const baseLinkHudText = ref("等待 rosbridge 连接");
 
 interface NavPoseAnchor {
@@ -280,18 +303,81 @@ let interactionStartPoint: THREE.Vector3 | null = null;
 let interactionCurrentPoint: THREE.Vector3 | null = null;
 let interactionStartGroundNormal: THREE.Vector3 | null = null;
 let interactionStartGroundMessage = "";
+let pctWaypointHeightNeedsReview = false;
 let interactionPreviewGroup: THREE.Group | null = null;
 let initialPoseCandidateGroup: THREE.Group | null = null;
 let initialPosePointCloud: THREE.Points | null = null;
 let offlineMapGroup: THREE.Group | null = null;
+let pctMapGroup: THREE.Group | null = null;
+let pctPreviewLayer: ReturnType<typeof createPctPreviewLayer> | null = null;
+let pctMapSession = "";
+let pctMapOriginalBounds: PctClipBounds | null = null;
+let pctMapClipBounds: PctClipBounds | null = null;
 let mappingLayer: ReturnType<typeof createMappingLayer> | null = null;
+let selectedRepairVertex: { target: "boundary" | "exclusion"; region: number; index: number } | null = null;
+let repairTransformAnchor: THREE.Group | null = null;
 let rasterLayer: ReturnType<typeof createRasterLayer> | null = null;
 const rasterPainting = computed(() => Boolean(props.rasterVisual?.document && props.rasterVisual.editing));
 let rasterPointerId: number | null = null;
 const rasterRaycaster = new THREE.Raycaster();
 const cropVertices = ref<[number, number][]>([]);
+const cropCloudPoints: number[][] = [];
 const cropCursor = ref<[number, number] | null>(null);
 const cropOverlay = ref<HTMLElement>();
+function repairPointerNdc(event: PointerEvent) {
+  const rect = renderer!.domElement.getBoundingClientRect();
+  return new THREE.Vector2((event.clientX - rect.left) / rect.width * 2 - 1,
+    1 - (event.clientY - rect.top) / rect.height * 2);
+}
+/** 顶点单击只负责选中；实际移动交由已有坐标轴控件仲裁。 */
+function repairPointerDown(event: PointerEvent) {
+  if (!props.mappingRepairEditable || props.mappingCropActive || event.button !== 0 || !renderer || !camera || !mappingLayer || !transformControls || !repairTransformAnchor) return;
+  mappingLayer.updateRepairHandleScale(camera);
+  const hit = mappingLayer.pickRepairVertex(repairPointerNdc(event), camera);
+  if (!hit) {
+    clearRepairSelection();
+    return;
+  }
+  selectedRepairVertex = { target: hit.target, region: hit.region, index: hit.index };
+  repairTransformAnchor.position.set(hit.x, hit.y, hit.z);
+  repairTransformAnchor.updateMatrixWorld(true);
+  transformControls.attachTranslationOnly(repairTransformAnchor,
+    hit.target === "boundary" && props.mappingVisual?.repairDraft?.method === "quad");
+  if (transformControlsHelper) transformControlsHelper.visible = true;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+function repairPointerMove(event: PointerEvent) {
+  if (!renderer || !camera || !props.mappingRepairEditable || props.mappingCropActive || transformControls?.dragging || transformControls?.axis) return;
+  renderer.domElement.style.cursor = mappingLayer?.pickRepairVertex(repairPointerNdc(event), camera) ? "pointer" : "";
+}
+function clearRepairSelection() {
+  if (!selectedRepairVertex) return;
+  selectedRepairVertex = null;
+  transformControls?.detach();
+  if (transformControlsHelper) transformControlsHelper.visible = false;
+  if (repairTransformAnchor) repairTransformAnchor.position.set(0, 0, 0);
+  if (!props.mappingVisual && initialPoseCandidateGroup) {
+    transformControls?.attach(initialPoseCandidateGroup, props.taskEditing);
+    if (transformControlsHelper) transformControlsHelper.visible = true;
+  }
+}
+watch(() => props.mappingRepairEditable, editable => {
+  if (!editable) {
+    if (renderer) renderer.domElement.style.cursor = "";
+    clearRepairSelection();
+  }
+});
+watch(() => props.mappingVisual?.repairDraft, draft => {
+  const selected = selectedRepairVertex;
+  if (!selected) return;
+  const point = selected.target === "boundary" ? draft?.corners[selected.index]
+    : draft?.exclusions[selected.region]?.[selected.index];
+  if (!point) { clearRepairSelection(); return; }
+  transformControls?.setTranslationZVisible(selected.target === "boundary" && draft?.method === "quad");
+  if (!transformControls?.dragging && repairTransformAnchor)
+    repairTransformAnchor.position.set(point[0], point[1], selected.target === "boundary" ? point[2] : draft!.height);
+});
 const cropPolyline = computed(() => [...cropVertices.value, ...(cropCursor.value && cropVertices.value.length ? [cropCursor.value] : [])]
   .map(([x, y]) => `${x},${y}`).join(" "));
 const cropPolygon = computed(() => cropVertices.value.map(([x, y]) => `${x},${y}`).join(" "));
@@ -302,24 +388,38 @@ function cropPosition(event: MouseEvent): [number, number] {
 }
 function addCropVertex(event: MouseEvent) {
   if (!cropOverlay.value) return;
-  const point = cropPosition(event);
+  let point = cropPosition(event);
   const first = cropVertices.value[0];
   const rect = cropOverlay.value.getBoundingClientRect();
-  if (first && cropVertices.value.length >= 3 &&
+  if (!props.mappingCropReferenceMode && first && cropVertices.value.length >= 3 &&
     Math.hypot((point[0] - first[0]) * rect.width / 100, (point[1] - first[1]) * rect.height / 100) < 14) {
     completeMappingCrop();
     return;
+  }
+  if (props.mappingCropPointMode) {
+    if (!camera || !mappingLayer) return;
+    const ndc = new THREE.Vector2(point[0] / 50 - 1, 1 - point[1] / 50);
+    const picked = mappingLayer.pickPoint(ndc, camera, 10, rect.height);
+    if (!picked) { emit("mappingPointMiss"); return; }
+    cropCloudPoints.push(picked.toArray());
+    const projected = picked.clone().project(camera);
+    point = [(projected.x + 1) * 50, (1 - projected.y) * 50];
   }
   cropVertices.value.push(point);
   emit("mappingCropVertices", cropVertices.value.length);
 }
 function undoMappingCropVertex() {
   cropVertices.value.pop();
+  if (props.mappingCropPointMode) cropCloudPoints.pop();
   emit("mappingCropVertices", cropVertices.value.length);
 }
 /** 闭合屏幕多边形并固定当前相机矩阵；后台据此投影世界点，镜头后方不会误选。 */
 function completeMappingCrop() {
-  if (cropVertices.value.length < 3 || !camera) return;
+  if (cropVertices.value.length < (props.mappingCropReferenceMode ? 1 : 3) || !camera) return;
+  if (props.mappingCropPointMode) {
+    emit("mappingCloudPolygon", cropCloudPoints.map(point => [...point]));
+    return;
+  }
   const polygon = cropVertices.value.map(([x, y]) => [x / 50 - 1, 1 - y / 50]);
   const area = polygon.reduce((sum, p, i) => {
     const next = polygon[(i + 1) % polygon.length];
@@ -333,6 +433,7 @@ function completeMappingCrop() {
 watch(() => props.mappingCropActive, active => {
   if (active) return;
   cropVertices.value = [];
+  cropCloudPoints.length = 0;
   cropCursor.value = null;
   emit("mappingCropVertices", 0);
 });
@@ -340,11 +441,11 @@ watch(() => props.mappingCropActive, active => {
 watch(() => props.mappingFocusToken, () => {
   const snapshot = props.mappingVisual?.snapshot;
   const points = snapshot?.points;
-  if (!camera || !controls || !points?.length) return;
   const bounds = snapshot?.bounds;
+  if (!camera || !controls || (!points?.length && !bounds)) return;
   const box = bounds && bounds.every(Number.isFinite)
     ? new THREE.Box3(new THREE.Vector3(bounds[0], bounds[1], bounds[2]), new THREE.Vector3(bounds[3], bounds[4], bounds[5]))
-    : new THREE.Box3().setFromArray(points);
+    : new THREE.Box3().setFromArray(points!);
   const center = box.getCenter(new THREE.Vector3());
   const radius = Math.max(1, box.getSize(new THREE.Vector3()).length() / 2);
   const halfFov = Math.atan(Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * Math.min(1, camera.aspect));
@@ -445,6 +546,12 @@ const supportTfTopics = [robotPoseTfTopic, "/tf", "/tf_static"];
 
 const hudDisplayCount = computed(() => props.displays.length);
 const currentInteractionMode = computed(() => props.interactionMode || "none");
+watch(() => [props.interactionMode, props.navigationProtocol, props.fixedFrame], () => {
+  pickWarning.value = "";
+});
+watch(() => [props.navigationProtocol, props.fixedFrame], () => {
+  if (pctMapGroup) pctMapGroup.visible = props.navigationProtocol === "pct" && normalizeFrameId(props.fixedFrame) === "map";
+});
 const canConsumeTopicData = computed(() => connectionLabel.value === "已连接");
 const emptyStateText = computed(() => {
   if (connectionLabel.value === "未配置地址") {
@@ -479,16 +586,44 @@ const baseLinkHudTone = computed(() => {
     : "success";
 });
 const offlineClipActive = ref(false);
+const clipTarget = ref<"offline" | "pct" | "mapping">("offline");
+let mappingMapClipBounds: BoundsPayload | null = null;
+const mappingMapOriginalBounds = computed<BoundsPayload | null>(() => props.mappingClipOriginal ? {
+  xmin: props.mappingClipOriginal.min[0], ymin: props.mappingClipOriginal.min[1], zmin: props.mappingClipOriginal.min[2],
+  xmax: props.mappingClipOriginal.max[0], ymax: props.mappingClipOriginal.max[1], zmax: props.mappingClipOriginal.max[2],
+} : null);
+const pctDisplayMode = ref<PctDisplayMode>("pointcloud");
+watch(() => props.pctDisplayMode, mode => {
+  if (mode && mode !== pctDisplayMode.value) setPctMapDisplayMode(mode);
+});
+const clipActive = computed(() => clipTarget.value === "mapping" ? !!props.mappingClipBounds : clipTarget.value === "pct" ? !!pctPreviewLayer : offlineClipActive.value);
+const clipTargetOptions = computed(() => props.mappingVisual ? [{ value: "mapping", label: "建图点云" }] : [
+  { value: "offline", label: "离线 PCD", disabled: !offlineClipActive.value },
+  { value: "pct", label: "PCT 层析", disabled: !pctPreviewLayer },
+]);
 const activeOfflineClipFace = ref<keyof BoundsPayload | null>(null);
 // 悬停高亮状态：与 activeOfflineClipFace 共同驱动同轴读数行亮起
 const hoveredOfflineClipFace = ref<keyof BoundsPayload | null>(null);
 // 裁剪边界响应式镜像：offlineMapClipBounds 是普通对象，模板读数依赖此副本驱动刷新
 const offlineClipBoundsView = ref<BoundsPayload | null>(null);
+watch(() => props.mappingClipBounds, bounds => {
+  mappingMapClipBounds = bounds ? {
+    xmin: bounds.min[0], ymin: bounds.min[1], zmin: bounds.min[2],
+    xmax: bounds.max[0], ymax: bounds.max[1], zmax: bounds.max[2],
+  } : null;
+  if (props.mappingVisual) { clipTarget.value = "mapping"; syncOfflineClipBoundsView(); }
+}, { immediate: true });
+watch(() => !!props.mappingVisual, active => {
+  if (active) clipTarget.value = "mapping";
+  else if (clipTarget.value === "mapping") clipTarget.value = pctPreviewLayer ? "pct" : "offline";
+  syncOfflineClipBoundsView();
+  if (active) emitMappingCamera();
+});
 const offlineMapDisplayMode = ref<OfflineMapDisplayMode>("voxel");
 
 // 面板展开状态由父组件侧边工具栏统一管理（与话题列表互斥）
 const offlineClipPanelVisible = computed(
-  () => offlineClipActive.value && props.offlineClipPanelOpen !== false,
+  () => clipActive.value && (props.mappingVisual ? props.mappingClipPanelOpen === true : props.offlineClipPanelOpen !== false),
 );
 
 // 悬停或拖拽中的面所在轴，用于读数行联动高亮
@@ -502,9 +637,37 @@ function setHoveredOfflineClipFace(face: keyof BoundsPayload | null) {
 }
 
 function syncOfflineClipBoundsView() {
-  offlineClipBoundsView.value = offlineMapClipBounds
-    ? { ...offlineMapClipBounds }
+  const bounds = clipTarget.value === "mapping" ? mappingMapClipBounds : clipTarget.value === "pct" ? pctMapClipBounds : offlineMapClipBounds;
+  offlineClipBoundsView.value = bounds
+    ? { ...bounds }
     : null;
+}
+
+/** 操作对象独立维护边界；切换对象不会清除另一张地图的可视裁剪。 */
+function setClipTarget(target: "offline" | "pct") {
+  if (target === "pct" && !pctPreviewLayer) return;
+  if (target === "offline" && !offlineClipActive.value) return;
+  clipTarget.value = target;
+  syncOfflineClipBoundsView();
+}
+
+function selectedClipBounds() {
+  if (clipTarget.value === "mapping") return { current: mappingMapClipBounds, original: mappingMapOriginalBounds.value };
+  return clipTarget.value === "pct"
+    ? { current: pctMapClipBounds, original: pctMapOriginalBounds }
+    : { current: offlineMapClipBounds, original: offlineMapOriginalBounds };
+}
+
+function updateSelectedClipGeometry() {
+  syncOfflineClipBoundsView();
+  if (clipTarget.value === "mapping") {
+    if (mappingMapClipBounds) emit("mappingClipChange", {
+      min: [mappingMapClipBounds.xmin, mappingMapClipBounds.ymin, mappingMapClipBounds.zmin],
+      max: [mappingMapClipBounds.xmax, mappingMapClipBounds.ymax, mappingMapClipBounds.zmax],
+    });
+  } else if (clipTarget.value === "pct") {
+    if (pctMapClipBounds) pctPreviewLayer?.setClipBounds(pctMapClipBounds);
+  } else updateOfflineMapGeometry();
 }
 const offlineVoxelBaseColor = new THREE.Color(offlineMapVoxelColor);
 const offlineVoxelColor = new THREE.Color();
@@ -522,6 +685,9 @@ function initializeScene() {
   scene = new THREE.Scene();
   mappingLayer = createMappingLayer(scene);
   mappingLayer.update(props.mappingVisual);
+  repairTransformAnchor = new THREE.Group();
+  repairTransformAnchor.name = "mapping-repair-vertex-anchor";
+  scene.add(repairTransformAnchor);
   rasterLayer = createRasterLayer(scene);
   rasterLayer.update(props.rasterVisual);
   scene.background = new THREE.Color("#e8e4da");
@@ -565,7 +731,7 @@ function initializeScene() {
   controls.mouseButtons.RIGHT = THREE.MOUSE.PAN;
   controls.addEventListener("change", () => {
     emit("viewOrientation", [camera!.quaternion.x, camera!.quaternion.y, camera!.quaternion.z, camera!.quaternion.w]);
-    if (props.mappingVisual) emit("mappingCamera", [camera!.position.x, camera!.position.y, camera!.position.z], camera!.position.distanceTo(controls!.target));
+    emitMappingCamera();
   });
   emit("viewOrientation", [camera.quaternion.x, camera.quaternion.y, camera.quaternion.z, camera.quaternion.w]);
 
@@ -576,6 +742,11 @@ function initializeScene() {
       if (controls) controls.enabled = !dragging;
     },
     () => {
+      if (selectedRepairVertex && repairTransformAnchor) {
+        const position: [number, number, number] = [repairTransformAnchor.position.x, repairTransformAnchor.position.y, repairTransformAnchor.position.z];
+        emit("mappingRepairVertexMove", selectedRepairVertex.target, selectedRepairVertex.region, selectedRepairVertex.index, position);
+        return;
+      }
       const candidate = getInitialPoseCandidate();
       if (!candidate) {
         return;
@@ -586,7 +757,7 @@ function initializeScene() {
       }
       sceneStatus.value = `初始化候选: x=${candidate.x.toFixed(3)}, y=${candidate.y.toFixed(3)}, z=${candidate.z.toFixed(3)}, roll=${candidate.roll.toFixed(2)}, pitch=${candidate.pitch.toFixed(2)}, yaw=${candidate.yaw.toFixed(2)}`;
     },
-    (event) => !!pickTaskMarker(event),
+    (event) => !props.mappingVisual && !!pickTaskMarker(event),
   );
   transformControlsHelper = transformControls.getHelper();
   transformControlsHelper.visible = false;
@@ -594,7 +765,16 @@ function initializeScene() {
 
   arena = createPlatformArena(scene);
   fitRendererSize();
+  emitMappingCamera();
   animate();
+}
+
+/** 向离线 PCD 查询传递当前真实视锥，避免只按相机距离估算显示区域。 */
+function emitMappingCamera() {
+  if (!props.mappingVisual || !camera || !controls) return;
+  camera.updateMatrixWorld();
+  const matrix = new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  emit("mappingCamera", [camera.position.x, camera.position.y, camera.position.z], camera.position.distanceTo(controls.target), matrix.toArray());
 }
 
 function fitRendererSize() {
@@ -612,6 +792,7 @@ function fitRendererSize() {
   renderer.setSize(width, height, false);
   camera.aspect = width / height;
   camera.updateProjectionMatrix();
+  emitMappingCamera();
 }
 
 function animate() {
@@ -672,6 +853,7 @@ function animate() {
   if (!transformControls?.dragging) controls?.update();
   transformControls?.updateScale();
   updateTaskMarkerScales();
+  mappingLayer?.updateRepairHandleScale(camera);
   renderer.render(scene, camera);
 }
 
@@ -832,7 +1014,9 @@ function teardownRenderer() {
   arena = null;
   clearInteractionPreview();
   clearInitialPoseCandidate();
+  clearRepairSelection();
   clearOfflineMapPointCloud();
+  clearPctMapPreview();
   clearAllTopicVisuals();
   clearSceneFadeItems();
   tfTransformHistoryByTopic.clear();
@@ -866,6 +1050,8 @@ function teardownRenderer() {
   renderer = null;
   mappingLayer?.dispose();
   mappingLayer = null;
+  repairTransformAnchor?.removeFromParent();
+  repairTransformAnchor = null;
   rasterLayer?.dispose();
   rasterLayer = null;
   scene = null;
@@ -2819,44 +3005,102 @@ function clearOfflineMapPointCloud(fadeOut = false) {
   syncOfflineClipBoundsView();
   offlineClipActive.value = false;
   activeOfflineClipFace.value = null;
+  if (clipTarget.value === "offline" && pctPreviewLayer) setClipTarget("pct");
+}
+
+/** 层析预览保留独立几何与裁剪状态，不改后端全量查格缓存。 */
+function attachPctMapPreview(preview: PctMapPreview, voxelBudget?: number) {
+  clearPctMapPreview();
+  if (!scene) return;
+  const layer = createPctPreviewLayer(preview, voxelBudget);
+  pctPreviewLayer = layer;
+  pctMapGroup = layer.group;
+  pctMapSession = preview.session;
+  pctMapOriginalBounds = { ...layer.originalBounds };
+  pctMapClipBounds = { ...layer.originalBounds };
+  pctDisplayMode.value = props.pctDisplayMode ?? "pointcloud";
+  layer.setMode(pctDisplayMode.value);
+  layer.group.visible = props.navigationProtocol === "pct" && normalizeFrameId(props.fixedFrame) === "map";
+  scene.add(layer.group);
+  setClipTarget("pct");
+  sceneStatus.value = `PCT 层析缓存已加载：${preview.shape[0]} 层。`;
+}
+
+function clearPctMapPreview() {
+  if (pctMapGroup) scene?.remove(pctMapGroup);
+  pctPreviewLayer?.dispose();
+  pctPreviewLayer = null;
+  pctMapGroup = null;
+  pctMapSession = "";
+  pctMapOriginalBounds = null;
+  pctMapClipBounds = null;
+  if (clipTarget.value === "pct") {
+    clipTarget.value = "offline";
+    syncOfflineClipBoundsView();
+  }
+}
+
+function setPctMapLayers(visible: PctLayerVisibility) {
+  pctPreviewLayer?.setVisible(visible);
+}
+
+function setPctMapVisualSettings(settings: PctVisualSettings) {
+  pctPreviewLayer?.setVisualSettings(settings);
+}
+
+function setPctMapDisplayMode(mode: PctDisplayMode) {
+  if (!pctPreviewLayer || mode === pctDisplayMode.value) return;
+  pctDisplayMode.value = mode;
+  pctPreviewLayer.setMode(mode);
+  emit("pctDisplayModeChange", mode);
+  sceneStatus.value = `PCT 层析预览已切换为${mode === "voxel" ? "占据网格" : mode === "render" ? "渲染" : "点云"}模式。`;
+}
+
+const selectedClipDisplayMode = computed(() => clipTarget.value === "mapping" ? "pointcloud" : clipTarget.value === "pct" ? pctDisplayMode.value : offlineMapDisplayMode.value);
+function setSelectedClipDisplayMode(mode: OfflineMapDisplayMode) {
+  if (clipTarget.value === "pct") setPctMapDisplayMode(mode);
+  else setOfflineMapDisplayMode(mode);
 }
 
 function moveOfflineClipFace(face: keyof BoundsPayload, direction: -1 | 1) {
-  if (!offlineMapClipBounds || !offlineMapOriginalBounds) {
-    sceneStatus.value = "请先加载离线地图点云。";
+  const { current, original } = selectedClipBounds();
+  if (!current || !original) {
+    sceneStatus.value = "请先加载裁剪对象。";
     return;
   }
   const axis = face.startsWith("x") ? "x" : face.startsWith("y") ? "y" : "z";
   const minKey = `${axis}min` as keyof BoundsPayload;
   const maxKey = `${axis}max` as keyof BoundsPayload;
-  const span = Math.max(0.05, boundsSize(offlineMapOriginalBounds, axis));
+  const span = Math.max(0.05, boundsSize(original, axis));
   const step = Math.max(0.02, span * 0.035);
   const minGap = Math.max(0.02, span * 0.01);
-  const originalMin = offlineMapOriginalBounds[minKey];
-  const originalMax = offlineMapOriginalBounds[maxKey];
-  const nextValue = offlineMapClipBounds[face] + direction * step;
+  const originalMin = original[minKey];
+  const originalMax = original[maxKey];
+  const nextValue = current[face] + direction * step;
   if (face.endsWith("min")) {
-    offlineMapClipBounds[face] = Math.min(
+    current[face] = Math.min(
       Math.max(nextValue, originalMin),
-      offlineMapClipBounds[maxKey] - minGap,
+      current[maxKey] - minGap,
     );
   } else {
-    offlineMapClipBounds[face] = Math.max(
+    current[face] = Math.max(
       Math.min(nextValue, originalMax),
-      offlineMapClipBounds[minKey] + minGap,
+      current[minKey] + minGap,
     );
   }
-  updateOfflineMapGeometry();
+  updateSelectedClipGeometry();
 }
 
 function resetOfflineClipBounds() {
-  if (!offlineMapOriginalBounds) {
-    sceneStatus.value = "请先加载离线地图点云。";
+  const { original } = selectedClipBounds();
+  if (!original) {
+    sceneStatus.value = "请先加载裁剪对象。";
     return;
   }
-  offlineMapClipBounds = cloneBounds(offlineMapOriginalBounds);
-  syncOfflineClipBoundsView();
-  updateOfflineMapGeometry();
+  if (clipTarget.value === "mapping") mappingMapClipBounds = cloneBounds(original);
+  else if (clipTarget.value === "pct") pctMapClipBounds = cloneBounds(original);
+  else offlineMapClipBounds = cloneBounds(original);
+  updateSelectedClipGeometry();
 }
 
 function clipAxisForFace(face: keyof BoundsPayload) {
@@ -2864,29 +3108,29 @@ function clipAxisForFace(face: keyof BoundsPayload) {
 }
 
 function setOfflineClipFaceValue(face: keyof BoundsPayload, value: number) {
-  if (!offlineMapClipBounds || !offlineMapOriginalBounds) {
+  const { current, original } = selectedClipBounds();
+  if (!current || !original) {
     return;
   }
   const axis = clipAxisForFace(face);
   const minKey = `${axis}min` as keyof BoundsPayload;
   const maxKey = `${axis}max` as keyof BoundsPayload;
-  const span = Math.max(0.05, boundsSize(offlineMapOriginalBounds, axis));
+  const span = Math.max(0.05, boundsSize(original, axis));
   const minGap = Math.max(0.02, span * 0.01);
-  const originalMin = offlineMapOriginalBounds[minKey];
-  const originalMax = offlineMapOriginalBounds[maxKey];
+  const originalMin = original[minKey];
+  const originalMax = original[maxKey];
   if (face.endsWith("min")) {
-    offlineMapClipBounds[face] = Math.min(
+    current[face] = Math.min(
       Math.max(value, originalMin),
-      offlineMapClipBounds[maxKey] - minGap,
+      current[maxKey] - minGap,
     );
   } else {
-    offlineMapClipBounds[face] = Math.max(
+    current[face] = Math.max(
       Math.min(value, originalMax),
-      offlineMapClipBounds[minKey] + minGap,
+      current[minKey] + minGap,
     );
   }
-  syncOfflineClipBoundsView();
-  updateOfflineMapGeometry();
+  updateSelectedClipGeometry();
 }
 
 // 手柄方向键映射：按键方向与手柄朝向一致表示扩大该方向裁剪范围，相反则收缩
@@ -2912,7 +3156,7 @@ function handleOfflineClipFaceKeydown(
   face: keyof BoundsPayload,
   event: KeyboardEvent,
 ) {
-  if (!offlineClipActive.value) {
+  if (!clipActive.value) {
     return;
   }
   const arrowKeys = offlineClipFaceArrowMap[face];
@@ -2936,14 +3180,15 @@ function beginOfflineClipFaceDrag(
   face: keyof BoundsPayload,
   event: PointerEvent,
 ) {
-  if (!offlineClipActive.value || !offlineMapClipBounds) {
-    sceneStatus.value = "请先加载离线地图点云。";
+  const { current } = selectedClipBounds();
+  if (!clipActive.value || !current) {
+    sceneStatus.value = "请先加载裁剪对象。";
     return;
   }
   offlineClipDragFace = face;
   offlineClipDragStartX = event.clientX;
   offlineClipDragStartY = event.clientY;
-  offlineClipDragStartValue = offlineMapClipBounds[face];
+  offlineClipDragStartValue = current[face];
   activeOfflineClipFace.value = face;
   const target = event.currentTarget;
   if (target instanceof HTMLElement) {
@@ -2954,12 +3199,13 @@ function beginOfflineClipFaceDrag(
 }
 
 function dragOfflineClipFace(event: PointerEvent) {
-  if (!offlineClipDragFace || !offlineMapOriginalBounds) {
+  const { original } = selectedClipBounds();
+  if (!offlineClipDragFace || !original) {
     return;
   }
   const face = offlineClipDragFace;
   const axis = clipAxisForFace(face);
-  const span = Math.max(0.05, boundsSize(offlineMapOriginalBounds, axis));
+  const span = Math.max(0.05, boundsSize(original, axis));
   const deltaX = event.clientX - offlineClipDragStartX;
   const deltaY = event.clientY - offlineClipDragStartY;
   const movementScale = span / 180;
@@ -3537,10 +3783,43 @@ function currentOfflineMapClipBoundsPayload() {
   return cloneBounds(offlineMapClipBounds);
 }
 
-async function resolveInitialPoseStartPoint(event: MouseEvent) {
+async function resolveInitialPoseStartPoint(event: MouseEvent, pctWaypoint = false) {
   const fallback = worldPointFromMouse(event, 0);
+  pctWaypointHeightNeedsReview = pctWaypoint;
   interactionStartGroundNormal = null;
   interactionStartGroundMessage = "";
+  if (pctWaypoint) {
+    if (normalizeFrameId(props.fixedFrame || "map") !== "map") {
+      reportPickWarning("PCT 目标使用 map 坐标系；请在 ROS 接入设置中切换固定坐标系。");
+      return fallback;
+    }
+    if (!pctMapSession) {
+      reportPickWarning("未加载 PCT pickle。可继续打点，但须核对地面 Z 后才能下发；建议先加载层析缓存。");
+      return fallback;
+    }
+    if (!camera || !renderer || !pctPreviewLayer) return null;
+    const rect = renderer.domElement.getBoundingClientRect();
+    const pointer = new THREE.Vector2(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1,
+    );
+    const sample = pctPreviewLayer.pickVisible(camera, pointer, rect.width, rect.height);
+    if (!sample) {
+      reportPickWarning("当前显示的 PCT 点云未命中；请点选可见图层中的点，或调整裁剪范围与视角。");
+      return null;
+    }
+    try {
+      const result = await queryPctMapCell(pctMapSession, sample.x, sample.y, sample.layer);
+      if (result.hit && [result.x, result.y, result.z].every(Number.isFinite)) {
+        pctWaypointHeightNeedsReview = false;
+        return new THREE.Vector3(result.x!, result.y!, result.z!);
+      }
+      reportPickWarning(result.message || "当前可见层的格点没有有效地表高度，请重新点选。");
+    } catch (error) {
+      reportPickWarning(`PCT 可见层查格失败：${(error as Error).message}；请确认后端服务与地图会话。`);
+    }
+    return null;
+  }
   if (!hasOfflineMapRaycastCache()) {
     return fallback;
   }
@@ -3591,6 +3870,12 @@ async function resolveInitialPoseStartPoint(event: MouseEvent) {
   }
 }
 
+/** 选点失败仍记录场景状态，同时在隐藏的底部状态栏之外给出可关闭提示。 */
+function reportPickWarning(message: string) {
+  sceneStatus.value = message;
+  pickWarning.value = message;
+}
+
 // 离线射线请求可能晚于鼠标松开返回，保留终点并用序号丢弃过期结果。
 let taskPickSerial = 0;
 let pendingRouteClick: {
@@ -3632,6 +3917,10 @@ function pickTaskRoute(event: MouseEvent): TaskRouteInsertion | null {
         x: hit.x,
         y: hit.y,
         z: a.z + (b.z - a.z) * t,
+        ...(props.navigationProtocol === "pct" ? {
+          heightReference: a.heightReference === b.heightReference ? a.heightReference : undefined,
+          heightNeedsReview: true,
+        } : {}),
         roll: 0,
         pitch: 0,
         yaw: routeInsertionYaw(
@@ -3706,7 +3995,7 @@ async function handlePointerDown(event: MouseEvent) {
   const point =
     currentInteractionMode.value === "initialpose" ||
     currentInteractionMode.value === "waypoint"
-      ? await resolveInitialPoseStartPoint(event)
+      ? await resolveInitialPoseStartPoint(event, startedMode === "waypoint" && props.navigationProtocol === "pct")
       : worldPointFromMouse(event);
   if (
     currentInteractionMode.value !== startedMode ||
@@ -3721,6 +4010,7 @@ async function handlePointerDown(event: MouseEvent) {
     }
     return;
   }
+  pickWarning.value = "";
   interactionStartPoint = point;
   interactionCurrentPoint = point.clone();
   controls && (controls.enabled = false);
@@ -3768,6 +4058,8 @@ function finishInteraction(emitResult: boolean) {
   const targetX = interactionStartPoint.x;
   const targetY = interactionStartPoint.y;
   const targetZ = interactionStartPoint.z;
+  const heightNeedsReview = pctWaypointHeightNeedsReview;
+  pctWaypointHeightNeedsReview = false;
   const groundNormal =
     mode === "initialpose" || mode === "waypoint"
       ? (interactionStartGroundNormal?.clone() ?? null)
@@ -3802,13 +4094,17 @@ function finishInteraction(emitResult: boolean) {
     sceneStatus.value = `已生成初始化候选位姿，可抓取点云并用三维控件微调。${groundMessage ? ` ${groundMessage}` : ""}`;
   }
   if (mode === "waypoint") {
-    const pose = {
+    const pose: TaskPose = {
       x: targetX,
       y: targetY,
       z: targetZ,
       roll: candidateEuler.x,
       pitch: candidateEuler.y,
       yaw: candidateEuler.z,
+      ...(props.navigationProtocol === "pct" ? {
+        heightReference: "ground" as const,
+        heightNeedsReview,
+      } : {}),
     };
     editTaskPose(pose);
     emit("taskPosePlaced", pose);
@@ -5606,6 +5902,7 @@ watch(
 
 // 任务覆盖层与 ROS 显示对象独立，切换侧栏不重建场景或连接。
 let taskRouteGroup: THREE.Group | null = null;
+let taskRoutePointIds: string[] = [];
 /** 编号优先于坐标轴拾取，和最终绘制层级保持一致。 */
 function pickTaskMarker(event: MouseEvent) {
   if (!props.taskEditing || !taskRouteGroup || !renderer || !camera)
@@ -5645,7 +5942,14 @@ function updateTaskMarkerScales() {
 /** 复制当前可解析的真实位姿，断开连接时拒绝使用缓存或演示坐标。 */
 function getTaskRobotPose(): TaskPose | null {
   if (connectionLabel.value !== "已连接") return null;
-  const matrix = resolveRobotTfPose()?.matrix;
+  const robotTfPose = resolveRobotTfPose();
+  if (props.navigationProtocol === "pct" &&
+    (normalizeFrameId(props.fixedFrame || "map") !== "map" || !robotTfPose ||
+      robotTfPose.fallback || robotTfPose.frame !== "body")) {
+    sceneStatus.value = "PCT 机器狗取点需要 map 下的 body 位姿；base_link 降级位姿不能直接当作机体中心。";
+    return null;
+  }
+  const matrix = robotTfPose?.matrix;
   if (matrix) {
     const position = new THREE.Vector3(),
       rotation = new THREE.Quaternion();
@@ -5658,6 +5962,7 @@ function getTaskRobotPose(): TaskPose | null {
       yaw: angles.z,
       roll: angles.x,
       pitch: angles.y,
+      ...(props.navigationProtocol === "pct" ? { heightReference: "body" as const, heightNeedsReview: false } : {}),
     };
   }
   const anchor = resolvePrimaryPoseAnchor();
@@ -5697,13 +6002,50 @@ function focusTaskPose(pose: TaskPose) {
   controls.target.copy(target);
   controls.update();
 }
+/** 同一组点位的拖动只更新几何数据，避免每帧重建编号纹理与整条路线。 */
+function updateTaskRoutePreview(points: TaskPoint[]): boolean {
+  const group = taskRouteGroup;
+  if (!group || points.length !== taskRoutePointIds.length ||
+    points.some((point, index) => point.id !== taskRoutePointIds[index])) return false;
+  const line = points.length > 1 ? group.children[points.length * 2] as THREE.Line : null;
+  const positions = line?.geometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+  const distances = line?.geometry.getAttribute("lineDistance") as THREE.BufferAttribute | undefined;
+  if (line && (!positions || positions.count !== points.length || !distances)) return false;
+  let distance = 0;
+  points.forEach((point, index) => {
+    const marker = group.children[index * 2] as THREE.Sprite;
+    const arrow = group.children[index * 2 + 1] as THREE.ArrowHelper;
+    marker.position.set(point.x, point.y, point.z + 0.06);
+    marker.userData.taskPoint = point;
+    arrow.position.set(point.x, point.y, point.z + 0.05);
+    arrow.setDirection(new THREE.Vector3(1, 0, 0).applyEuler(
+      new THREE.Euler(point.roll ?? 0, point.pitch ?? 0, point.yaw, "XYZ"),
+    ));
+    if (positions && distances) {
+      positions.setXYZ(index, point.x, point.y, point.z + 0.04);
+      if (index) {
+        const previous = points[index - 1];
+        distance += Math.hypot(point.x - previous.x, point.y - previous.y, point.z - previous.z);
+      }
+      distances.setX(index, distance);
+    }
+  });
+  if (positions && distances) {
+    positions.needsUpdate = true;
+    distances.needsUpdate = true;
+    line!.geometry.computeBoundingSphere();
+  }
+  return true;
+}
 /** 编号和虚线表示任务顺序；朝向箭头使用 ROS Z-up 坐标。 */
 function rebuildTaskRoute() {
+  const points = props.taskPoints || [];
+  if (updateTaskRoutePreview(points)) return;
   if (taskRouteGroup) clearThreeObject(taskRouteGroup);
   taskRouteGroup = null;
-  if (!scene || !props.taskPoints?.length) return;
+  taskRoutePointIds = [];
+  if (!scene || !points.length) return;
   const group = new THREE.Group();
-  const points = props.taskPoints;
   points.forEach((point, index) => {
     const color =
       index === 0
@@ -5778,6 +6120,7 @@ function rebuildTaskRoute() {
   }
   scene.add(group);
   taskRouteGroup = group;
+  taskRoutePointIds = points.map(point => point.id);
 }
 watch(() => props.taskPoints, rebuildTaskRoute, { deep: true });
 
@@ -5792,6 +6135,12 @@ defineExpose<NavViewerExpose>({
   focusOnNdtPose,
   attachOfflineMapPointCloud,
   clearOfflineMapPointCloud,
+  attachPctMapPreview,
+  clearPctMapPreview,
+  setPctMapLayers,
+  setPctMapVisualSettings,
+  setPctMapDisplayMode,
+  setClipTarget,
   setOfflineMapDisplayMode,
   updateOfflineMapVisualSettings,
   attachInitialPosePointCloud,
@@ -5808,6 +6157,8 @@ onMounted(async () => {
     resizeObserver.observe(mountRef.value);
   }
   renderer?.domElement.addEventListener("mousedown", handlePointerDown);
+  renderer?.domElement.addEventListener("pointerdown", repairPointerDown, true);
+  renderer?.domElement.addEventListener("pointermove", repairPointerMove, true);
   renderer?.domElement.addEventListener("pointerdown", sceneTouchDown);
   renderer?.domElement.addEventListener("pointerdown", rasterPointerDown);
   renderer?.domElement.addEventListener("pointermove", rasterPointerMove);
@@ -5832,6 +6183,8 @@ onBeforeUnmount(() => {
   }
   resizeObserver?.disconnect();
   renderer?.domElement.removeEventListener("mousedown", handlePointerDown);
+  renderer?.domElement.removeEventListener("pointerdown", repairPointerDown, true);
+  renderer?.domElement.removeEventListener("pointermove", repairPointerMove, true);
   renderer?.domElement.removeEventListener("pointerdown", sceneTouchDown);
   renderer?.domElement.removeEventListener("pointerdown", rasterPointerDown);
   renderer?.domElement.removeEventListener("pointermove", rasterPointerMove);
@@ -5868,53 +6221,62 @@ onBeforeUnmount(() => {
 
     <div class="nav-viewer-stage">
       <div ref="mountRef" class="nav-viewer-canvas-host"></div>
+      <div v-if="pickWarning" class="glass nav-viewer-pick-warning" role="alert">
+        <span><strong>无法在地图打点</strong><small>{{ pickWarning }}</small></span>
+        <button type="button" aria-label="关闭选点提示" @click.stop="pickWarning = ''"><X :size="14" /></button>
+      </div>
       <div v-if="mappingCropActive" ref="cropOverlay" class="mapping-scene-crop"
-        aria-label="主视图点云多边形裁剪区域" @click.prevent="addCropVertex"
+        :aria-label="mappingCropReferenceMode ? '主视图点云参考点选取' : '主视图点云多边形裁剪区域'" @click.prevent="addCropVertex"
         @mousemove="cropCursor = cropPosition($event)" @mouseleave="cropCursor = null">
         <svg class="mapping-scene-crop-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          <polygon v-if="cropVertices.length >= 3" :points="cropPolygon" class="mapping-scene-crop-fill" />
-          <polyline v-if="cropVertices.length" :points="cropPolyline" class="mapping-scene-crop-line" />
+          <polygon v-if="!mappingCropReferenceMode && cropVertices.length >= 3" :points="cropPolygon" class="mapping-scene-crop-fill" />
+          <polyline v-if="!mappingCropReferenceMode && cropVertices.length" :points="cropPolyline" class="mapping-scene-crop-line" />
         </svg>
         <span v-for="([x, y], index) in cropVertices" :key="index" class="mapping-scene-crop-node"
           :class="{ 'mapping-scene-crop-first': index === 0 }" :style="{ left: `${x}%`, top: `${y}%` }"></span>
       </div>
       <div
         class="nav-offline-clip-widget"
-        :class="{ disabled: !offlineClipPanelVisible }"
+        :class="{ disabled: !offlineClipPanelVisible, 'navigation-clip': taskEditing, 'mapping-clip': clipTarget === 'mapping' }"
       >
         <div class="nav-offline-clip-head">
           <span class="nav-offline-clip-title">坐标裁剪</span>
-          <span class="nav-offline-clip-hint">拖动轴向裁剪点云</span>
+          <span class="nav-offline-clip-hint">{{ clipTarget === 'mapping' ? '隐藏区不参与处理，原始点保留' : '拖动轴向裁剪当前预览，不修改原始地图' }}</span>
         </div>
-        <div
+        <div class="nav-offline-clip-target">
+          <span>操作对象</span>
+          <PlatformSelect :model-value="clipTarget" label="裁剪操作对象" :options="clipTargetOptions"
+            @update:model-value="setClipTarget(String($event) === 'pct' ? 'pct' : 'offline')" />
+        </div>
+        <div v-if="clipTarget !== 'mapping'"
           class="nav-offline-display-toggle"
           role="group"
           aria-label="离线地图显示模式"
         >
           <button
             type="button"
-            :class="{ active: offlineMapDisplayMode === 'voxel' }"
-            :disabled="!offlineClipActive"
+            :class="{ active: selectedClipDisplayMode === 'voxel' }"
+            :disabled="!clipActive"
             title="显示占据 voxel 方块"
-            @click="setOfflineMapDisplayMode('voxel')"
+            @click="setSelectedClipDisplayMode('voxel')"
           >
             占据网格
           </button>
           <button
             type="button"
-            :class="{ active: offlineMapDisplayMode === 'pointcloud' }"
-            :disabled="!offlineClipActive"
+            :class="{ active: selectedClipDisplayMode === 'pointcloud' }"
+            :disabled="!clipActive"
             title="显示下采样点云"
-            @click="setOfflineMapDisplayMode('pointcloud')"
+            @click="setSelectedClipDisplayMode('pointcloud')"
           >
             点云
           </button>
           <button
             type="button"
-            :class="{ active: offlineMapDisplayMode === 'render' }"
-            :disabled="!offlineClipActive"
+            :class="{ active: selectedClipDisplayMode === 'render' }"
+            :disabled="!clipActive"
             title="使用暮光材质和阴影渲染占据 voxel"
-            @click="setOfflineMapDisplayMode('render')"
+            @click="setSelectedClipDisplayMode('render')"
           >
             渲染
           </button>
@@ -6070,7 +6432,7 @@ onBeforeUnmount(() => {
         <button
           class="nav-offline-clip-reset"
           type="button"
-          :disabled="!offlineClipActive"
+          :disabled="!clipActive"
           @click="resetOfflineClipBounds"
         >
           ↻ 重置裁剪

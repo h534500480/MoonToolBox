@@ -1,9 +1,10 @@
 // 功能说明：保存自定义远程命令，并为每个按钮独立管理 SSH 执行会话。
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import {
   CUSTOM_COMMANDS_STORAGE_KEY, parseCustomCommands, reorderVisibleCommands,
   validateCustomCommand, type CustomCommand,
 } from "../lib/customCommands";
+import { loadRemoteSecrets, saveRemoteSecrets } from "../lib/localSecrets";
 
 export interface RemoteCommandSettings {
   port: number;
@@ -37,7 +38,7 @@ function loadSettings(): RemoteCommandSettings {
   } catch { return defaults; }
 }
 
-/** 密码只留在页面内存；每条命令对应独立 WebSocket，关闭页面会逐条断开。 */
+/** 凭据只在用户主动保存时持久化；每条命令仍使用独立 WebSocket。 */
 export function useCustomCommands(rosBridgeUrl: () => string) {
   const items = ref<CustomCommand[]>(loadCommands());
   const settings = ref<RemoteCommandSettings>(loadSettings());
@@ -49,12 +50,14 @@ export function useCustomCommands(rosBridgeUrl: () => string) {
   const heartbeatTimers = new Map<string, number>();
   let clockTimer: number | null = null;
 
-  watch(settings, value => {
+  async function saveSettings(): Promise<void> {
+    const value = settings.value;
+    await saveRemoteSecrets({ password: value.password, accessToken: value.accessToken });
     try {
       const publicSettings = { port: value.port, username: value.username, initCommand: value.initCommand };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(publicSettings));
-    } catch (error) { feedback.value = `保存 SSH 设置失败：${String(error)}`; }
-  }, { deep: true });
+    } catch (error) { throw new Error(`保存 SSH 设置失败：${String(error)}`); }
+  }
 
   function persist(next: CustomCommand[]): boolean {
     try {
@@ -247,6 +250,11 @@ export function useCustomCommands(rosBridgeUrl: () => string) {
   }
 
   onMounted(() => {
+    void loadRemoteSecrets().then(saved => {
+      if (!saved) return;
+      if (!settings.value.password) settings.value.password = saved.password;
+      if (!settings.value.accessToken) settings.value.accessToken = saved.accessToken;
+    }).catch(error => { feedback.value = `读取已保存 SSH 凭据失败：${String(error)}`; });
     clockTimer = window.setInterval(() => { now.value = Date.now(); }, 1000);
     window.addEventListener("pagehide", closePageSessions);
   });
@@ -257,6 +265,6 @@ export function useCustomCommands(rosBridgeUrl: () => string) {
   });
   return { items, settings, jobs, feedback, now,
     activeCount: computed(() => Object.values(jobs.value).filter(job => ACTIVE_STATUSES.has(job.status)).length),
-    upsert, remove, reorderVisible, execute, stop, stopAll, sendInput, runTaskAction,
+    upsert, remove, reorderVisible, execute, stop, stopAll, sendInput, runTaskAction, saveSettings,
     taskActionError: () => { const request = remoteRequest("true"); return "error" in request ? request.error : null; } };
 }

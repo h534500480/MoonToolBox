@@ -38,7 +38,8 @@
               { style: "position:absolute;top:15px;left:20px;z-index:20" },
               "隔离测试 · 合成点云与轨迹 · 仅本机 9199",
             ),
-            h(MappingWorkspace, { active: true, controller: m }),
+            h(MappingWorkspace, { active: true, controller: m, cropActive: false,
+              cropPointMode: false, cropReferenceMode: false, cropVertices: 0 }),
           ]);
       },
     }).mount("#app");

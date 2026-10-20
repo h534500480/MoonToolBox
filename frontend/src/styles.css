@@ -601,6 +601,8 @@ input[type="range"] {
   padding: 5px;
   border-radius: 13px;
 }
+.nav-side-tools.navigation-tools { right: var(--nav-clip-tools-right, 16px); top: 90px; z-index: 14; }
+.navigation-workspace.clip-dock-overlay .nav-side-tools.navigation-tools { top: 76px; z-index: 17; }
 .nav-side-tool-btn {
   width: 34px;
   height: 34px;
@@ -1687,6 +1689,12 @@ td {
 .mapping-actions {
   margin-top: 16px;
 }
+.pct-generate-panel .section-subtitle { margin-top: 10px; }
+.pct-generate-panel .text-field { min-width: 0; width: 100%; }
+.pct-advanced { margin-top: 14px; padding: 10px 12px; border: 1px solid rgba(255,255,255,.55); border-radius: 12px; background: rgba(255,255,255,.2); }
+.pct-mode-row { display: flex; align-items: center; gap: 12px; margin-top: 12px; color: #626965; font-size: 11px; }
+.pct-advanced summary { cursor: pointer; color: #626965; font-size: 11px; }
+.pct-overwrite { display: flex; align-items: center; gap: 8px; margin-top: 14px; color: #646a68; font-size: 11px; }
 .mapping-stats {
   display: flex;
   flex-wrap: wrap;
@@ -1834,6 +1842,37 @@ td {
 .scene-fill .nav-viewer-empty-state {
   display: none;
 }
+.nav-viewer-pick-warning {
+  position: absolute;
+  z-index: 24;
+  left: 50%;
+  bottom: clamp(96px, 18vh, 150px);
+  transform: translateX(-50%);
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(360px, calc(100% - 24px));
+  padding: 10px 11px 10px 14px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  color: #40443d;
+}
+.nav-viewer-pick-warning span { display: grid; gap: 3px; min-width: 0; }
+.nav-viewer-pick-warning strong { font-size: 12px; font-weight: 600; }
+.nav-viewer-pick-warning small { font-size: 11px; line-height: 1.45; color: #666960; }
+.nav-viewer-pick-warning button {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 7px;
+  color: #696c65;
+  background: rgba(255, 255, 255, .55);
+  cursor: pointer;
+}
+.nav-viewer-pick-warning button:hover { background: rgba(255, 255, 255, .85); }
 /* 离线裁剪 HUD：毛玻璃小卡片，悬浮于三维场景之上。 */
 .nav-offline-clip-widget {
   position: absolute;
@@ -1855,6 +1894,29 @@ td {
 .nav-offline-clip-widget.disabled {
   display: none;
 }
+.nav-offline-clip-widget.navigation-clip {
+  right: var(--nav-clip-widget-right, 66px);
+  top: 90px;
+  z-index: 13;
+}
+.navigation-workspace.clip-dock-overlay .nav-offline-clip-widget.navigation-clip {
+  top: 76px;
+  max-height: calc(100% - 115px);
+  overflow-y: auto;
+  z-index: 16;
+}
+@media (max-width: 700px) {
+  .navigation-workspace.mapping-clip-open .mapping-source-panel {
+    width: min(46vw, 220px);
+  }
+  .nav-offline-clip-widget.mapping-clip {
+    right: 8px;
+    top: 152px;
+    width: min(42vw, 190px);
+    max-height: calc(100% - 235px);
+    overflow-y: auto;
+  }
+}
 .nav-offline-clip-head {
   display: flex;
   flex-direction: column;
@@ -1871,6 +1933,15 @@ td {
   font-size: 11px;
   color: #7d8078;
 }
+.nav-offline-clip-target {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: #696c65;
+}
+.nav-offline-clip-target .platform-select { flex: 1; }
 .nav-offline-display-toggle {
   display: flex;
   gap: 3px;

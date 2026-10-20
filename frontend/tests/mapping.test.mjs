@@ -20,10 +20,10 @@ for (const name of ["model", "cloud", "grid", "export", "sample"]) {
   urls[name] =
     "data:text/javascript;base64," + Buffer.from(js).toString("base64");
 }
-const { defaultMappingConfig, validateMappingConfig, cloneMappingConfig } = await import(
+const { defaultMappingConfig, validateMappingConfig, cloneMappingConfig, migrateMappingConfig } = await import(
   urls.model
 );
-const { decodeCloud, filterCloud } = await import(urls.cloud);
+const { clipCloud, decodeCloud, filterCloud } = await import(urls.cloud);
 const { RayGrid, encodePgm } = await import(urls.grid);
 const { encodePcd, encodeMapYaml } = await import(urls.export);
 const { sampleCloud } = await import(urls.sample);
@@ -45,7 +45,16 @@ const config = structuredClone(defaultMappingConfig);
 const reactiveConfig = reactive(structuredClone(config));
 assert.throws(() => structuredClone(reactiveConfig));
 assert.deepEqual(cloneMappingConfig(reactiveConfig), config);
+const legacyMappingConfig = { ...config, gridSource: undefined, gridTopic: undefined,
+  gridStatusTopic: undefined, gridFrame: undefined };
+assert.equal(migrateMappingConfig(legacyMappingConfig).gridSource, "topic");
+assert.equal(migrateMappingConfig({ ...legacyMappingConfig, cloudTopic: "/other/cloud_world" }).gridSource, "local");
 const squareMatrix = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+const visibleBounds = { min: [0, -1, -1], max: [1, 1, 1] };
+const clipped = clipCloud(Float32Array.from([0, 0, 0, 2, 0, 0, 1, 0, 0]), visibleBounds);
+assert.deepEqual(Array.from(clipped), [0, 0, 0, 1, 0, 0]);
+assert.deepEqual(Array.from(filterCloud(clipped, { kind: "voxel", leaf: .5 })), [0, 0, 0, 1, 0, 0]);
+assert.throws(() => clipCloud(clipped, { min: [2, 0, 0], max: [1, 1, 1] }));
 const screenPolygon = { kind: "screenPolygon", polygon: [[-.6, 0], [0, .6], [.6, 0], [0, -.6]], matrix: squareMatrix, inside: true };
 assert.deepEqual(Array.from(filterCloud(Float32Array.from([0, 0, 0, .5, .5, 0, 0, 0, 2]), screenPolygon)), [0, 0, 0]);
 assert.deepEqual(Array.from(filterCloud(Float32Array.from([0, 0, 0, .5, .5, 0]), { ...screenPolygon, inside: false })), [.5, .5, 0]);

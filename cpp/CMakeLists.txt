@@ -55,3 +55,13 @@ add_executable(mapping_edit_cli
     src/mapping/pcd_reader.cpp
 )
 target_include_directories(mapping_edit_cli PRIVATE ${COMMON_INCLUDE_DIR})
+
+# PCT CPU 原生核心不依赖 ROS、PCL 或 CUDA；PCD 由 Python 工作进程逐片读取。
+add_library(pct_tomogram_cpu SHARED src/pct_tomogram_cpu/pct_tomogram_cpu.cpp)
+set_target_properties(pct_tomogram_cpu PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}
+    LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR})
+find_package(OpenMP QUIET)
+if(OpenMP_CXX_FOUND)
+    target_link_libraries(pct_tomogram_cpu PRIVATE OpenMP::OpenMP_CXX)
+endif()

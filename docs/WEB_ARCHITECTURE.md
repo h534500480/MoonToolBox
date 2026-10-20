@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | / | NavigationWorkspace / useNavigationController | 共享 rosbridge、TF/PointCloud2/Map/Path/Marker/Bspline、初始位姿、导航目标/暂停/恢复/取消、延迟、参数、录制 |
 | /tools/pcd-map | MappingPage | pcd_map/run → pcd_map_cli → PGM/YAML/PNG |
-| /tools/pcd-tile | MappingPage | 预扫描、pcd_tile/run → pcd_tile_cli → 切片/metadata |
+| /tools/pcd-tile | MappingPage | 预扫描、pcd_tile/run → pcd_tile_cli → 切片/metadata；独立 PCT 生成任务经 `pct_tomogram_jobs.py` 选择本项目内置 CPU/CUDA 核心输出 pickle |
 | /tools/global-relocalization | RelocalizationWorkspace / useRelocalizationController | PCD/候选点读取、人工 YAML/审核 CSV、C++ 真实 candidates/descriptors/ring_keys/sector_keys |
 
 候选编辑包含锁定、删除区域、回收站和历史。加载真实文件清除演示历史；全部删除后禁止将空审核误判为自动重采样。质量过滤和导出格式沿用原算法。

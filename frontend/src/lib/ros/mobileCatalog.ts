@@ -51,6 +51,7 @@ export const defaultMobileTopicOptions: MobileNavTopicOption[] = [
   { key: "/ndt_pose", label: "NDT 位姿", type: "geometry_msgs/msg/PoseStamped", note: "优先用于显示定位箭头。" },
   { key: "/odometry/filtered", label: "融合里程计", type: "nav_msgs/msg/Odometry", note: "查看导航运动和位姿连续性。" },
   { key: "/plan", label: "当前路径", type: "nav_msgs/msg/Path", note: "常规路径叠加项。" },
+  { key: "/pct_path", label: "PCT 三维全局路线", type: "nav_msgs/msg/Path", note: "map 坐标系下的 PCT 全局路线。" },
   { key: "/tf", label: "TF 树", type: "tf2_msgs/msg/TFMessage", note: "查看 base_link 与地图坐标系链路。" },
   { key: "/scan", label: "LaserScan", type: "sensor_msgs/msg/LaserScan", note: "查看局部避障输入。" },
   { key: "/geneox_mid360_obstacle", label: "冷静区/危险区", type: "std_msgs/msg/UInt8", note: "绑定定位位姿绘制风险区。" },
@@ -60,6 +61,8 @@ export const defaultMobileTopicOptions: MobileNavTopicOption[] = [
   { key: "/ndt_score", label: "NDT 评分", type: "std_msgs/msg/Float32", note: "适合趋势显示和失配预警。" },
   { key: "/fastlio_ndt_observation_debug", label: "NDT 观测调试", type: "std_msgs/msg/String", note: "字符串 JSON，重点关注 sigma_xy 和 sigma_yaw。" },
   { key: "/nav2_status", label: "Nav2 状态汇总", type: "std_msgs/msg/String", note: "字符串 JSON，总状态看板核心话题。" },
+  { key: "/nav_status", label: "PCT 导航状态", type: "std_msgs/msg/String", note: "PCT 调度器状态，含目标上下文。" },
+  { key: "/nav_goal_context", label: "PCT 目标上下文", type: "std_msgs/msg/String", note: "仅用于诊断。" },
   { key: "/nav2_goal_context", label: "导航任务上下文", type: "std_msgs/msg/String", note: "字符串 JSON，适合看 active / paused / request_planid。" },
   { key: "/cmd_vel", label: "控制输出", type: "geometry_msgs/msg/Twist", note: "判断 Nav2 是否真的在输出控制指令。" },
 ];

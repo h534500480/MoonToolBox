@@ -1,5 +1,10 @@
 """功能说明：四模块 API 与公共文件、ROS 诊断入口。"""
 import mimetypes
+import os
+import secrets
+import uuid
+from urllib.parse import urlparse
+from threading import Lock
 from io import BytesIO
 from pathlib import Path
 
@@ -37,7 +42,10 @@ from app.services.nav_recordings import (
     read_nav_recording_text,
     save_nav_recording,
 )
-from app.services.nav_offline_map import preview_nav_offline_map, raycast_nav_offline_map
+from app.services.nav_offline_map import preview_nav_offline_map, raycast_nav_offline_map, activate_nav_offline_cache
+from app.services.pct_map_preview import PctMapPreview
+from app.services.nav_preview_jobs import start_preview, get_preview, cancel_preview
+from app.services.pct_tomogram_jobs import start_pct_tomogram, get_pct_tomogram, cancel_pct_tomogram
 from app.services.pcd_preview import preview_pcd_tile
 from app.services.ros_data_source import (
     inspect_ros_data_source,
@@ -53,12 +61,204 @@ from app.services.mapping_offline import (
     remove_session, sample_session, start_live_session, live_status, stop_live_session,
 )
 import json
+
 import re
 import shutil
 from app.services.mapping_offline import SESSION_ROOT
 
 
 router = APIRouter()
+_pct_map_lock = Lock()
+_pct_map_session: tuple[str, PctMapPreview] | None = None
+
+
+@router.post("/tools/ros_nav_test/map-preview-jobs/{kind}")
+def post_nav_preview_job(kind: str, payload: dict):
+    """后台启动 PCT 或离线 PCD 预览，避免一次长请求阻塞进度与取消操作。"""
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        return start_preview(kind, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.get("/tools/ros_nav_test/map-preview-jobs/{job_id}")
+def get_nav_preview_job(job_id: str):
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        return get_preview(job_id).snapshot()
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/tools/ros_nav_test/map-preview-jobs/{job_id}/cancel")
+def post_nav_preview_cancel(job_id: str):
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        return cancel_preview(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/tools/ros_nav_test/map-preview-jobs/{job_id}/result")
+def get_nav_preview_result(job_id: str):
+    """PCT 结果沿用原二进制图层协议，PCD 结果沿用原 JSON 预览协议。"""
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        job = get_preview(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with job.lock:
+        if job.state != "done" or job.result is None:
+            raise HTTPException(status_code=409, detail="地图预览尚未完成或已取消")
+        result = job.result
+    if job.kind == "pcd":
+        return result[0]
+    _preview, metadata = result
+    return {**metadata, "session": job_id}
+
+
+@router.get("/tools/ros_nav_test/map-preview-jobs/{job_id}/layer/{kind}")
+def get_nav_preview_layer(job_id: str, kind: str):
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        job = get_preview(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with job.lock:
+        if job.kind != "pct" or job.state != "done" or job.result is None:
+            raise HTTPException(status_code=409, detail="PCT 预览尚未完成")
+        preview = job.result[0]
+    if kind not in preview.clouds:
+        raise HTTPException(status_code=404, detail="PCT 显示图层不存在")
+    return Response(preview.clouds[kind], media_type="application/octet-stream")
+
+
+@router.post("/tools/ros_nav_test/map-preview-jobs/{job_id}/activate")
+def activate_nav_preview_layer(job_id: str):
+    """仅在浏览器接收完预览后切换对应拾取缓存，取消时保留旧地图。"""
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        job = get_preview(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    with job.lock:
+        if job.state != "done" or job.result is None:
+            raise HTTPException(status_code=409, detail="地图预览尚未完成")
+        result = job.result
+    if job.kind == "pcd":
+        activate_nav_offline_cache(result[1])
+        return {"session": job_id}
+    preview = result[0]
+    global _pct_map_session
+    with _pct_map_lock:
+        _pct_map_session = (job_id, preview)
+    return {"session": job_id}
+
+
+def _require_pct_generation_access(request: Request):
+    """生成任务可调用本机 Python；局域网仅允许 HTTPS 页面携有效访问令牌调用。"""
+    page = urlparse(request.headers.get("origin") or request.headers.get("referer") or "")
+    peer = request.client.host if request.client else ""
+    if page.hostname in {"localhost", "127.0.0.1"} and peer in {"localhost", "127.0.0.1", "::1"}:
+        return
+    token = os.environ.get("ROS_PLATFORM_REMOTE_COMMAND_TOKEN", "")
+    supplied = request.headers.get("X-PCT-Access-Token", "")
+    if page.scheme == "https" and token and secrets.compare_digest(supplied, token):
+        return
+    raise HTTPException(status_code=403, detail="PCT 生成仅限本机页面，或通过 HTTPS 页面并携平台访问令牌使用")
+
+
+@router.post("/tools/pcd_tile/pct-generate")
+def post_pct_generate(payload: dict, request: Request):
+    """PCD 切片板块独立启动 CUDA 层析，不改变切片 CLI 的既有行为。"""
+    if not is_tool_enabled("pcd_tile"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    _require_pct_generation_access(request)
+    try:
+        return start_pct_tomogram(payload)
+    except (ValueError, OSError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/tools/pcd_tile/pct-generate")
+def get_pct_generate(request: Request):
+    if not is_tool_enabled("pcd_tile"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    _require_pct_generation_access(request)
+    return get_pct_tomogram()
+
+
+@router.post("/tools/pcd_tile/pct-generate/{job_id}/cancel")
+def post_pct_generate_cancel(job_id: str, request: Request):
+    if not is_tool_enabled("pcd_tile"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    _require_pct_generation_access(request)
+    try:
+        return cancel_pct_tomogram(job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+def _current_pct_map(session: str) -> PctMapPreview:
+    with _pct_map_lock:
+        current = _pct_map_session
+    if not current or current[0] != session:
+        raise HTTPException(status_code=409, detail="PCT 地图预览已清除或被新地图替换，请重新加载")
+    return current[1]
+
+
+@router.post("/tools/ros_nav_test/pct-map")
+async def load_pct_map(payload: dict):
+    """仅从后端本机可信路径读取层析缓存；不接受浏览器上传的任意 pickle。"""
+    if not is_tool_enabled("ros_nav_test"):
+        raise HTTPException(status_code=404, detail="Tool not enabled")
+    try:
+        preview = await run_in_threadpool(PctMapPreview, str(payload.get("path") or ""),
+                                          float(payload.get("body_height") or 0.5))
+        metadata = await run_in_threadpool(preview.build, int(payload.get("max_points") or 100000),
+                                           payload.get("layer"))
+    except (ValueError, OSError, KeyError, TypeError, MemoryError) as exc:
+        raise HTTPException(status_code=400, detail=f"PCT 缓存加载失败：{exc}") from exc
+    session = uuid.uuid4().hex
+    global _pct_map_session
+    with _pct_map_lock:
+        _pct_map_session = (session, preview)
+    return {**metadata, "session": session}
+
+
+@router.get("/tools/ros_nav_test/pct-map/{session}/{kind}")
+def get_pct_map_layer(session: str, kind: str):
+    preview = _current_pct_map(session)
+    if kind not in preview.clouds:
+        raise HTTPException(status_code=404, detail="PCT 显示图层不存在")
+    return Response(preview.clouds[kind], media_type="application/octet-stream")
+
+
+@router.post("/tools/ros_nav_test/pct-map/{session}/raycast")
+async def post_pct_map_raycast(session: str, payload: dict):
+    preview = _current_pct_map(session)
+    try:
+        return await run_in_threadpool(preview.raycast, payload.get("origin") or [], payload.get("direction") or [])
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/tools/ros_nav_test/pct-map/{session}/cell")
+async def post_pct_map_cell(session: str, payload: dict):
+    """只查询前端已拾取可见层的原始格点，不重新做跨层射线选择。"""
+    preview = _current_pct_map(session)
+    try:
+        return await run_in_threadpool(preview.query_cell, float(payload["x"]),
+                                       float(payload["y"]), int(payload["layer"]))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail=f"PCT 格点查询参数无效：{exc}") from exc
 
 
 def _mapping_sample_response(payload, session_id):
@@ -92,12 +292,13 @@ async def post_mapping_offline_import(request: Request):
                     output.write(chunk)
             if size == 0:
                 raise RuntimeError("PCD 文件为空")
-            settings = {"budget": 60000, "camera": [0, 0, 0], "radius": 0, "nearShare": .75}
+            view_header = request.headers.get("X-Mapping-View")
+            settings = json.loads(view_header) if view_header else {"budget": 60000, "camera": [0, 0, 0], "radius": 0, "nearShare": .75}
             return _mapping_sample_response(await run_in_threadpool(sample_session, session_id, settings), session_id)
         except BaseException:
             remove_session(session_id)
             raise
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 

@@ -6,7 +6,7 @@ import json
 import math
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import yaml
 
@@ -233,7 +233,9 @@ def _parse_map_yaml(path: str, pgm_path: str = "") -> Dict[str, Any]:
     }
 
 
-def _run_nav_pcd_preview(path: str, voxel_leaf_m: float, max_points: int) -> Dict[str, Any]:
+def _run_nav_pcd_preview(path: str, voxel_leaf_m: float, max_points: int,
+                         progress: Callable[[str, int], None] | None = None,
+                         register_process: Callable[[subprocess.Popen], None] | None = None) -> Dict[str, Any]:
     if not NAV_PCD_PREVIEW_CLI.exists():
         raise RuntimeError(f"C++ CLI 不存在: {NAV_PCD_PREVIEW_CLI}")
 
@@ -246,21 +248,34 @@ def _run_nav_pcd_preview(path: str, voxel_leaf_m: float, max_points: int) -> Dic
         "--max-points",
         str(max_points),
     ]
-    completed = subprocess.run(
-        command,
-        cwd=str(ROOT_DIR),
-        capture_output=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if completed.returncode != 0:
-        detail = completed.stderr.strip() or completed.stdout.strip() or "nav_pcd_preview_cli 执行失败"
+    if progress:
+        command.append("--progress")
+    process = subprocess.Popen(command, cwd=str(ROOT_DIR), stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                               errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if register_process:
+        register_process(process)
+    output = []
+    assert process.stdout is not None
+    try:
+        for line in process.stdout:
+            if line.startswith("PROGRESS ") and progress:
+                _, scanned, total = line.split()
+                progress(f"扫描 PCD · {int(scanned):,} / {int(total):,} 点",
+                         5 + int(70 * min(1, int(scanned) / max(1, int(total)))))
+            else:
+                output.append(line)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait()
+        process.stdout.close()
+    raw_output = "".join(output)
+    if process.returncode != 0:
+        detail = raw_output.strip() or "nav_pcd_preview_cli 执行失败"
         raise RuntimeError(detail)
     try:
-        return json.loads(completed.stdout)
+        return json.loads(raw_output)
     except json.JSONDecodeError as exc:
         raise RuntimeError("nav_pcd_preview_cli 输出不是有效 JSON") from exc
 
@@ -275,19 +290,17 @@ def _build_occupancy_cache(
     voxel_leaf_m: float,
     max_points: int,
     occupancy_voxel_m: float,
-) -> None:
-    global _OCCUPANCY_CACHE
+) -> OfflineOccupancyCache:
     points = pcd_preview.get("points") or []
     safe_occupancy_voxel_m = max(0.05, min(2.0, float(occupancy_voxel_m or 0.30)))
-    _OCCUPANCY_CACHE = OfflineOccupancyCache(
+    return OfflineOccupancyCache(
         cache_key=_cache_key(pcd_path, voxel_leaf_m, max_points),
         points=points,
         voxel_m=safe_occupancy_voxel_m,
     )
 
 
-def _occupancy_preview_payload(max_voxels: int) -> Dict[str, Any]:
-    cache = _OCCUPANCY_CACHE
+def _occupancy_preview_payload(cache: OfflineOccupancyCache | None, max_voxels: int) -> Dict[str, Any]:
     if cache is None:
         return {
             "voxel_m": 0.0,
@@ -459,7 +472,10 @@ def preview_nav_offline_map(
     occupancy_voxel_m: float = 0.30,
     max_points: int = 60000,
     max_voxels: int = 60000,
-) -> Dict[str, Any]:
+    progress: Callable[[str, int], None] | None = None,
+    register_process: Callable[[subprocess.Popen], None] | None = None,
+    commit: bool = True,
+) -> Dict[str, Any] | tuple[Dict[str, Any], OfflineOccupancyCache]:
     """生成导航测试页离线地图预览数据，供前端以 map 坐标系渲染。"""
     pcd_file = _ensure_file(pcd_path, "离线 PCD ")
     safe_voxel_leaf = min(5.0, max(0.01, float(voxel_leaf_m or 0.20)))
@@ -467,11 +483,29 @@ def preview_nav_offline_map(
     safe_max_points = min(300000, max(1000, int(max_points or 60000)))
     safe_max_voxels = min(200000, max(1000, int(max_voxels or 60000)))
 
-    pcd_preview = _run_nav_pcd_preview(str(pcd_file), safe_voxel_leaf, safe_max_points)
-    _build_occupancy_cache(str(pcd_file), pcd_preview, safe_voxel_leaf, safe_max_points, safe_occupancy_voxel)
+    pcd_preview = _run_nav_pcd_preview(str(pcd_file), safe_voxel_leaf, safe_max_points,
+                                       progress, register_process)
+    if progress:
+        progress("构建占据网格", 80)
+    cache = _build_occupancy_cache(str(pcd_file), pcd_preview, safe_voxel_leaf, safe_max_points, safe_occupancy_voxel)
+    if progress:
+        progress("读取地图元数据", 90)
     map_info = _parse_map_yaml(map_yaml_path, map_pgm_path) if map_yaml_path.strip() else None
-    return {
+    occupancy = _occupancy_preview_payload(cache, safe_max_voxels)
+    if progress:
+        progress("准备预览数据", 95)
+    result = {
         "pcd": pcd_preview,
-        "occupancy": _occupancy_preview_payload(safe_max_voxels),
+        "occupancy": occupancy,
         "map": map_info,
     }
+    if not commit:
+        return result, cache
+    activate_nav_offline_cache(cache)
+    return result
+
+
+def activate_nav_offline_cache(cache: OfflineOccupancyCache) -> None:
+    """仅在预览已交付给前端后替换射线拾取缓存。"""
+    global _OCCUPANCY_CACHE
+    _OCCUPANCY_CACHE = cache

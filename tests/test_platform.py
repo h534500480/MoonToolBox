@@ -92,6 +92,21 @@ class PlatformIntegrationTest(unittest.TestCase):
         hit = self.get('/api/tools/ros_nav_test/offline-map-raycast', {'origin':[0,0,3], 'direction':[0,0,-1]})
         self.assertTrue(hit.get('hit'), hit)
 
+    def test_navigation_preview_job_http(self):
+        """确认新后台任务可通过页面使用的 HTTP 路径轮询并取得旧格式预览。"""
+        started = self.get('/api/tools/ros_nav_test/map-preview-jobs/pcd',
+                           {'pcd_path': str(self.pcd), 'max_points': 6000})
+        job_id = started['id']
+        for _ in range(100):
+            status = self.get(f'/api/tools/ros_nav_test/map-preview-jobs/{job_id}')
+            if status['state'] in {'done', 'failed'}:
+                break
+            time.sleep(.05)
+        self.assertEqual(status['state'], 'done', status)
+        self.assertEqual(status['percent'], 95)
+        result = self.get(f'/api/tools/ros_nav_test/map-preview-jobs/{job_id}/result')
+        self.assertGreater(result['pcd']['input_points'], 0)
+
     def test_large_cloud_edit_api_preserves_original(self):
         upload = Request(self.url + '/api/mapping/offline/import', data=self.pcd.read_bytes(),
                          headers={'Content-Type': 'application/octet-stream'}, method='POST')

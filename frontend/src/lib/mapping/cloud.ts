@@ -129,6 +129,18 @@ function neighbors(
   visit(root);
   return best;
 }
+/** 处理范围只取当前可见点；隐藏点不参与邻域统计，也不进入处理结果。 */
+export function clipCloud(points: Float32Array, bounds: import("./model").MappingClipBounds, inside = true): Float32Array {
+  if (bounds.min.length !== 3 || bounds.max.length !== 3 ||
+      bounds.min.some((value, axis) => !Number.isFinite(value) || !Number.isFinite(bounds.max[axis]) || value > bounds.max[axis]))
+    throw Error("可见点云裁剪范围无效");
+  const visible: number[] = [];
+  for (let i = 0; i < points.length; i += 3) {
+    if (bounds.min.every((min, axis) => points[i + axis] >= min && points[i + axis] <= bounds.max[axis]) === inside)
+      visible.push(points[i], points[i + 1], points[i + 2]);
+  }
+  return Float32Array.from(visible);
+}
 export function filterCloud(
   points: Float32Array,
   spec: FilterSpec,
@@ -136,6 +148,7 @@ export function filterCloud(
   const finite = (v: number, min: number, max: number) =>
     Number.isFinite(v) && v >= min && v <= max;
   const keep: number[] = [];
+  if (spec.kind === "surfaceRepair") throw Error("地表修补需要后端完整点云，不能处理显示抽样");
   if (spec.kind === "voxel") {
     if (!finite(spec.leaf, 0.001, 100)) throw Error("体素尺寸无效");
     const cells = new Map<string, number[]>();

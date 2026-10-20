@@ -1,5 +1,5 @@
 // 功能说明：在后台线程累计地图、匹配扫描位姿、生成射线栅格，并维护可撤销的点云编辑历史。
-import { decodeCloud, filterCloud } from "./cloud";
+import { clipCloud, decodeCloud, filterCloud } from "./cloud";
 import { RayGrid } from "./grid";
 import { sampleCloud, type SampleConfig } from "./sample";
 import {
@@ -185,7 +185,13 @@ self.onmessage = (event: MessageEvent) => {
     } else if (m.type === "preview") {
       if (!frozen) throw Error("先结束接收，冻结点云后再编辑");
       preview = null;
-      preview = filterCloud(frozen, m.spec);
+      if (m.spec.selection) {
+        const visible = filterCloud(clipCloud(frozen, m.spec.selection), m.spec);
+        const hidden = clipCloud(frozen, m.spec.selection, false);
+        preview = new Float32Array(hidden.length + visible.length);
+        preview.set(hidden);
+        preview.set(visible, hidden.length);
+      } else preview = filterCloud(frozen, m.spec);
     } else if (m.type === "apply") {
       if (!preview || !frozen) throw Error("请先预览");
       undo.push(frozen);

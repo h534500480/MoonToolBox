@@ -16,6 +16,10 @@ export interface MappingConfig {
   odomTopic: string;
   frame: string;
   cloudMode: "scan" | "map";
+  gridSource: "topic" | "local";
+  gridTopic: string;
+  gridStatusTopic: string;
+  gridFrame: string;
   leaf: number;
   maxPoints: number;
   syncTolerance: number;
@@ -28,6 +32,10 @@ export const defaultMappingConfig: MappingConfig = {
   odomTopic: "/superlio/mapping/odom",
   frame: "world",
   cloudMode: "scan",
+  gridSource: "topic",
+  gridTopic: "/superlio/mapping/occupancy_grid",
+  gridStatusTopic: "/superlio/mapping/grid_status",
+  gridFrame: "map",
   leaf: 0.15,
   maxPoints: 300000,
   syncTolerance: 0.03,
@@ -52,8 +60,18 @@ export function migrateMappingConfig(config: MappingConfig): MappingConfig {
   const oldPreset = config.cloudTopic === "/superlio/raw_cloud_world" &&
     config.pathTopic === "/superlio/raw_path" && config.odomTopic === "/superlio/raw_odom" &&
     config.frame === "world" && config.cloudMode === "scan";
-  return oldPreset ? { ...config, cloudTopic: defaultMappingConfig.cloudTopic,
+  const migrated = oldPreset ? { ...config, cloudTopic: defaultMappingConfig.cloudTopic,
     pathTopic: defaultMappingConfig.pathTopic, odomTopic: defaultMappingConfig.odomTopic } : config;
+  const independent = migrated.cloudTopic === defaultMappingConfig.cloudTopic;
+  return {
+    ...defaultMappingConfig,
+    ...migrated,
+    gridSource: migrated.gridSource || (independent ? "topic" : "local"),
+    gridTopic: migrated.gridTopic || defaultMappingConfig.gridTopic,
+    gridStatusTopic: migrated.gridStatusTopic || defaultMappingConfig.gridStatusTopic,
+    gridFrame: migrated.gridFrame || defaultMappingConfig.gridFrame,
+    grid: { ...defaultMappingConfig.grid, ...migrated.grid },
+  };
 }
 export interface MappingPose {
   position: Vec3;
@@ -63,9 +81,35 @@ export interface MappingPose {
 export interface GridSnapshot extends GridConfig {
   cells: Uint8Array;
 }
+/** 主视图使用的有限栅格预览；topic 快照可以是非正方形且只做显示抽样。 */
+export interface GridImage {
+  width: number;
+  height: number;
+  resolution: number;
+  originX: number;
+  originY: number;
+  z: number;
+  cells: Uint8Array;
+  sampled: boolean;
+}
+export interface MappingGridStatus {
+  state: string;
+  session_id: string;
+  frame_id: string;
+  map_version: number;
+  accepted_scans: number;
+  reset_count: number;
+  scans_since_reset: number;
+  unmatched_messages: number;
+  error: string;
+  width: number;
+  height: number;
+  min_z: number;
+}
 export interface MappingSnapshot {
   points: Float32Array;
   renderPoints?: Float32Array;
+  repairPoints?: Float32Array;
   bounds?: [number, number, number, number, number, number];
   grid: GridSnapshot | null;
   frames: number;
@@ -76,8 +120,12 @@ export interface MappingSnapshot {
   undo: number;
   redo: number;
 }
+export interface RepairDraft { corners: number[][]; exclusions: number[][][]; height: number; method: "fit" | "quad" }
 export interface MappingVisual {
+  repairDraft?: RepairDraft | null;
+  clipBounds?: MappingClipBounds | null;
   snapshot: MappingSnapshot | null;
+  grid: GridImage | null;
   path: Float32Array;
   showCloud: boolean;
   showPath: boolean;
@@ -88,7 +136,20 @@ export interface MappingVisual {
   pointSize: number;
   color: string;
 }
-export type FilterSpec =
+export interface SurfaceRepairSpec {
+  kind: "surfaceRepair";
+  method: "fit" | "quad";
+  boundary: number[][];
+  corners: number[][];
+  reference?: { samples: number[][] };
+  exclusions: number[][][];
+  spacing: number;
+  tolerance: number;
+  referenceRadius: number;
+}
+export interface MappingClipBounds { min: Vec3; max: Vec3 }
+export type FilterSpec = (
+  | SurfaceRepairSpec
   | { kind: "voxel"; leaf: number }
   | { kind: "radius"; radius: number; neighbors: number }
   | { kind: "sor"; neighbors: number; sigma: number }
@@ -99,18 +160,21 @@ export type FilterSpec =
       polygon: number[][];
       axes: [number, number];
       inside: boolean;
-    };
+    }) & { selection?: MappingClipBounds };
 /** 开始前校验资源上限，拒绝非有限数和会造成无限射线循环的配置。 */
 export function validateMappingConfig(c: MappingConfig) {
   const num = (n: number, lo: number, hi: number, label: string) => {
     if (!Number.isFinite(n) || n < lo || n > hi)
       throw Error(`${label}须在 ${lo}～${hi} 之间`);
   };
-  for (const t of [c.cloudTopic, c.pathTopic, c.odomTopic])
+  for (const t of [c.cloudTopic, c.pathTopic, c.odomTopic,
+    ...(c.gridSource === "topic" ? [c.gridTopic, c.gridStatusTopic] : [])])
     if (!/^\/[A-Za-z0-9_/]+$/.test(t))
       throw Error("话题名必须以 / 开头，仅包含字母、数字、下划线和 /");
   if (!c.frame.trim()) throw Error("请填写固定坐标系");
   if (!["scan", "map"].includes(c.cloudMode)) throw Error("点云语义无效");
+  if (!["topic", "local"].includes(c.gridSource)) throw Error("栅格来源无效");
+  if (c.gridSource === "topic" && !c.gridFrame.trim()) throw Error("栅格坐标系不能为空");
   num(c.leaf, 0.02, 5, "累计体素");
   num(c.maxPoints, 1000, 1000000, "最大点数");
   num(c.syncTolerance, 0, 0.1, "时间匹配容差");

@@ -1,6 +1,6 @@
 <!-- 功能说明：复刻 platform 地图工具页布局，接通参数、预扫描、执行和真实输出预览。 -->
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, reactive, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import {
   ArrowLeft,
   Map,
@@ -12,12 +12,16 @@ import {
   FolderOpen,
 } from "@lucide/vue";
 import PlatformLauncher from "../components/PlatformLauncher.vue";
+import PlatformSelect from "../components/PlatformSelect.vue";
 import {
   browsePath,
   fetchPcdTilePreview,
   openLocalPath,
   buildBackendImageUrl,
+  pctGenerateRequest,
+  cancelPctGenerate,
 } from "../api/client";
+import type { PctGenerateJob } from "../api/client";
 import type { ToolDefinition } from "../types";
 const props = defineProps<{
   tool: ToolDefinition;
@@ -34,6 +38,11 @@ const values = reactive<Record<string, string>>({}),
   feedback = ref(""),
   preview = ref("");
 const map = computed(() => props.tool.key === "pcd_map");
+const pctJob = ref<PctGenerateJob | null>(null);
+const pctBusy = ref(false);
+const pctParameterKeys = ["resolution", "slice_dh", "kernel_size", "interval_min", "interval_free",
+  "slope_max", "step_max", "standable_ratio", "cost_barrier", "safe_margin", "inflation", "max_grid_cells"];
+let pctTimer: ReturnType<typeof setInterval> | null = null;
 const groups = computed(() =>
   map.value
     ? [
@@ -70,7 +79,7 @@ function reset() {
 }
 watch(() => props.tool.key, reset, { immediate: true });
 const field = (key: string) => props.tool.fields.find((f) => f.key === key)!;
-const pathField = (key: string) => key === "input_pcd" || key === "output_dir";
+const pathField = (key: string) => ["input_pcd", "output_dir"].includes(key);
 async function browse(key: string) {
   try {
     const result = await browsePath({
@@ -83,6 +92,48 @@ async function browse(key: string) {
     feedback.value = `文件选择失败：${(e as Error).message}`;
   }
 }
+async function browseTileDirectory() {
+  try {
+    const result = await browsePath({ mode: "open_dir", title: "选择 PCD 切片目录", initial_path: values.input_pcd });
+    if (result) values.input_pcd = result;
+  } catch (e) {
+    feedback.value = `目录选择失败：${(e as Error).message}`;
+  }
+}
+/** PCT 生成独立于切片运行结果；轮询后端进程，切页返回时恢复其状态。 */
+async function refreshPctJob() {
+  try {
+    pctJob.value = await pctGenerateRequest("GET");
+  } catch (e) {
+    feedback.value = `PCT 任务状态读取失败：${(e as Error).message}`;
+  }
+}
+async function generatePct() {
+  feedback.value = "";
+  if (!values.input_pcd?.trim()) { feedback.value = "请选择 PCD 文件或切片目录"; return; }
+  pctBusy.value = true;
+  try {
+    pctJob.value = await pctGenerateRequest("POST", { ...values });
+  } catch (e) {
+    feedback.value = `PCT 生成启动失败：${(e as Error).message}`;
+  } finally {
+    pctBusy.value = false;
+  }
+}
+async function stopPct() {
+  if (!pctJob.value?.id) return;
+  try {
+    pctJob.value = await cancelPctGenerate(pctJob.value.id);
+  } catch (e) {
+    feedback.value = `PCT 取消失败：${(e as Error).message}`;
+  }
+}
+onMounted(() => {
+  if (map.value) return;
+  void refreshPctJob();
+  pctTimer = setInterval(() => { if (pctJob.value?.status === "running") void refreshPctJob(); }, 1000);
+});
+onBeforeUnmount(() => { if (pctTimer) clearInterval(pctTimer); });
 async function openOutput() {
   try {
     await openLocalPath(values.output_dir || "output_tiles");
@@ -104,8 +155,10 @@ function submit() {
     feedback.value = "请选择输入 PCD";
     return;
   }
+  const displayedKeys = new Set(groups.value.flatMap(group => group.keys));
   const numeric = props.tool.fields.filter(
     (f) =>
+      displayedKeys.has(f.key) &&
       !pathField(f.key) &&
       !["base_name", "format", "zip_output"].includes(f.key),
   );
@@ -201,6 +254,32 @@ function submit() {
           </button>
         </div>
       </form>
+      <section v-if="!map" class="glass-strong mapping-group pct-generate-panel">
+        <h2><Layers :size="15" />PCT 层析 pickle<i /></h2>
+          <p class="section-subtitle">使用后端内置的 PCT CPU 或 CUDA 层析算法。输入沿用上方 PCD 文件或切片目录；结果写入输出目录的 pct/tomogram.pickle，不修改机器人地图。</p>
+        <div class="mapping-actions">
+          <button type="button" :disabled="pctJob?.status === 'running'" @click="browseTileDirectory"><FolderOpen :size="13" />选择 PCD 切片目录</button>
+        </div>
+          <div class="pct-mode-row"><span>{{ field('backend').label }}</span><PlatformSelect
+            :model-value="values.backend" :disabled="pctJob?.status === 'running'" label="PCT 层析计算模式"
+            :options="[{ value: 'cpu', label: 'CPU（默认）' }, { value: 'cuda', label: 'CUDA GPU' }]"
+            @update:model-value="values.backend = String($event)" /></div>
+        <details class="pct-advanced"><summary>层析参数配置</summary>
+          <div class="mapping-fields">
+            <label v-for="key in pctParameterKeys" :key="key" class="field"><span>{{ field(key).label }}</span>
+              <input v-model="values[key]" class="text-field" type="number" step="any" /></label>
+              <template v-if="values.backend === 'cpu'"><label v-for="key in ['cpu_threads', 'cpu_grid_memory_mb']" :key="key" class="field"><span>{{ field(key).label }}</span>
+                <input v-model="values[key]" class="text-field" type="number" step="1" /></label></template>
+          </div>
+        </details>
+        <label class="pct-overwrite"><input v-model="values.overwrite_pct" type="checkbox" true-value="true" false-value="false" />覆盖输出目录中已有的 tomogram.pickle</label>
+        <div class="mapping-actions"><button class="primary-btn" type="button" :disabled="pctBusy || pctJob?.status === 'running'" @click="generatePct">
+          <Play :size="14" />{{ pctBusy ? '启动中…' : '生成 PCT pickle' }}</button>
+          <button v-if="pctJob?.status === 'running'" type="button" @click="stopPct">取消生成</button></div>
+          <p class="section-subtitle">CPU 模式使用本项目编译的原生层析库；CUDA 模式另需匹配驱动的 CuPy。两种模式均需 NumPy/Open3D，在后端本机生成，不通过 ROS 下发。</p>
+        <p v-if="pctJob && pctJob.status !== 'idle'" class="feedback" role="status">{{ pctJob.message }}<br />{{ pctJob.output_path }}</p>
+        <pre v-if="pctJob?.logs.length" class="logs">{{ pctJob.logs.join('\n') }}</pre>
+      </section>
       <p v-if="feedback" class="feedback" role="alert">{{ feedback }}</p>
       <section v-if="preview" class="glass-strong mapping-group">
         <h2>预扫描结果</h2>

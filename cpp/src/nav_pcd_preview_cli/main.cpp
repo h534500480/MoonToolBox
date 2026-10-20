@@ -35,6 +35,7 @@ struct Args {
     std::string pcd_path;
     double voxel_leaf_m = 0.20;
     int max_points = 60000;
+    bool progress = false;
 };
 
 void print_usage() {
@@ -76,6 +77,8 @@ Args parse_args(int argc, char** argv) {
             args.voxel_leaf_m = parse_double(require_value(flag), flag);
         } else if (flag == "--max-points") {
             args.max_points = parse_int(require_value(flag), flag);
+        } else if (flag == "--progress") {
+            args.progress = true;
         } else if (flag == "--help" || flag == "-h") {
             print_usage();
             std::exit(0);
@@ -156,8 +159,14 @@ int main(int argc, char** argv) {
         Bounds3 input_bounds;
         Bounds3 sampled_bounds;
         int input_points = 0;
+        std::size_t scanned_points = 0;
+        const std::size_t total_points = reader.points();
 
         reader.for_each_xyz([&](float x, float y, float z) {
+            ++scanned_points;
+            if (args.progress && scanned_points % 65536 == 0) {
+                std::cerr << "PROGRESS " << scanned_points << " " << total_points << "\n" << std::flush;
+            }
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) {
                 return;
             }
@@ -168,6 +177,9 @@ int main(int argc, char** argv) {
             const int vz = voxel_index(z, args.voxel_leaf_m);
             voxels.emplace(pack_voxel(vx, vy, vz), Point3{x, y, z});
         });
+        if (args.progress) {
+            std::cerr << "PROGRESS " << scanned_points << " " << total_points << "\n" << std::flush;
+        }
 
         std::vector<Point3> points;
         points.reserve(voxels.size());

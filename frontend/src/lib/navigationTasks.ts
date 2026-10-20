@@ -7,12 +7,19 @@ export interface TaskPose {
   // 兼容旧任务文件：缺失的横滚和俯仰按零处理，新增点保存完整姿态。
   roll?: number;
   pitch?: number;
+  heightReference?: "ground" | "body";
+  heightNeedsReview?: boolean;
 }
 export interface TaskPoint extends TaskPose {
   id: string;
   name: string;
   arrivalCommand?: string;
   waitAfterCommandSeconds?: number;
+}
+/** 场景只预览已有点的编辑草稿；任务数据仍以保存操作为准，取消即可恢复原点。 */
+export function taskScenePoints(points: TaskPoint[], draft: TaskPoint | null): TaskPoint[] {
+  if (!draft || !validTaskPose(draft) || !points.some(point => point.id === draft.id)) return points;
+  return points.map(point => point.id === draft.id ? draft : point);
 }
 /** 到点命令作为任务快照保存；等待时长在命令成功退出后才开始计时。 */
 export function validTaskPointAction(point: TaskPoint): boolean {
@@ -47,6 +54,7 @@ export interface NavigationTask {
   id: string;
   name: string;
   frame: string;
+  planner?: "nav2" | "pct";
   kind?: string;
   createdAt: string;
   points: TaskPoint[];
@@ -89,7 +97,9 @@ export function validTaskPose(value: any): boolean {
       (key) =>
         value[key] === undefined ||
         (typeof value[key] === "number" && Number.isFinite(value[key])),
-    )
+    ) &&
+    (value.heightReference === undefined || value.heightReference === "ground" || value.heightReference === "body") &&
+    (value.heightNeedsReview === undefined || typeof value.heightNeedsReview === "boolean")
   );
 }
 /** 对本地存储和导入文件使用同一校验，避免非法坐标进入三维场景。 */
@@ -112,6 +122,7 @@ export function parseTasks(raw: string): NavigationTask[] {
       !task.name.trim() ||
       typeof task.frame !== "string" ||
       !task.frame.trim() ||
+      (task.planner !== undefined && task.planner !== "nav2" && task.planner !== "pct") ||
       (task.kind !== undefined &&
         (typeof task.kind !== "string" || !task.kind.trim())) ||
       !Number.isFinite(Date.parse(task.createdAt)) ||
@@ -135,6 +146,7 @@ export function parseTasks(raw: string): NavigationTask[] {
       pointIds.add(point.id);
       point.roll ??= 0;
       point.pitch ??= 0;
+      if (task.planner !== "nav2") point.heightReference ??= "body";
       point.arrivalCommand ??= "";
       point.waitAfterCommandSeconds ??= 0;
     }

@@ -18,6 +18,7 @@ export type RunStatus =
   | "cancelling"
   | "executing"
   | "waiting"
+  | "awaiting_ready"
   | "completed"
   | "failed"
   | "cancelled";
@@ -44,6 +45,7 @@ export interface GoalProgress {
 }
 export interface CommandResult {
   uncertain?: boolean;
+  retryWhenReady?: boolean;
   ok: boolean;
   message: string;
 }
@@ -56,6 +58,9 @@ export interface PointActionExecutor {
 export interface NavigationTransport {
   readonly available: boolean;
   readonly unavailableReason?: string;
+  readonly deferUntilReady?: boolean;
+  readonly sessionKey?: string;
+  subscribeAvailability?(listener: () => void): () => void;
   subscribeProgress?(listener: (progress: GoalProgress) => void): () => void;
   recoverHeldGoal?(command: "pause" | "cancel", goalId: string): Promise<CommandResult>;
   cancelMachineGoal?(): Promise<CommandResult>;
@@ -104,6 +109,7 @@ export const runStatusLabels: Record<RunStatus, string> = {
   cancelling: "取消中",
   executing: "执行点位指令",
   waiting: "等待中",
+  awaiting_ready: "等待导航就绪",
   completed: "已完成",
   failed: "失败停止",
   cancelled: "已取消",
@@ -120,6 +126,7 @@ export const isRunActive = (state: RunState) =>
     "cancelling",
     "executing",
     "waiting",
+    "awaiting_ready",
   ].includes(state.status);
 
 /** 执行期间固定点位快照；忽略重复、旧目标和旧任务反馈，避免跳点或重复下发。 */
@@ -143,6 +150,9 @@ export class NavigationRunner {
   private pointWaitRemaining = 0;
   private waitingForPoint = false;
   private replacingGoal = false;
+  private pendingDispatch = false;
+  private runSessionKey = "";
+  private unsubscribeAvailability?: () => void;
   constructor(
     private transport: NavigationTransport,
     private changed: (state: RunState) => void,
@@ -168,6 +178,7 @@ export class NavigationRunner {
     this.unsubscribe = transport.subscribe((feedback) =>
       this.receive(feedback),
     );
+    this.unsubscribeAvailability = transport.subscribeAvailability?.(() => this.tryPendingDispatch());
   }
   private update(patch: Partial<RunState>) {
     this.state = { ...this.state, ...patch };
@@ -197,6 +208,7 @@ export class NavigationRunner {
     this.clearCycleTimer();
     this.stopPointAction();
     this.waitingForCycle = false;
+    this.pendingDispatch = false;
     this.update({
       status: "idle",
       runId: "",
@@ -224,6 +236,9 @@ export class NavigationRunner {
     try {
       this.task = parseTasks(JSON.stringify({ version: 1, tasks: [task] }))[0];
       if (!this.task.points.length) throw new Error("请先添加任务点位。");
+      if (this.task.points.some(point =>
+        point.heightNeedsReview || (this.task?.planner === "pct" && !point.heightReference)))
+        throw new Error("PCT 点位高度尚未核对，请确认每点的 Z 与地面／机体参考。");
       if (this.task.points.some(point => point.arrivalCommand?.trim())) {
         const error = this.pointActionExecutor?.ready() || (!this.pointActionExecutor ? "到点指令执行通道未接入。" : null);
         if (error) throw new Error(error);
@@ -236,6 +251,8 @@ export class NavigationRunner {
     this.stopPointAction();
     this.waitingForCycle = false;
     this.replacingGoal = false;
+    this.pendingDispatch = false;
+    this.runSessionKey = this.transport.sessionKey || "";
     this.update({
       runId: createTaskId(),
       taskId: task.id,
@@ -251,6 +268,13 @@ export class NavigationRunner {
   /** 每次仅发送当前索引；接受响应不推进进度，等待终态反馈。 */
   private async dispatch() {
     if (this.disposed || !this.task) return;
+    if (this.transport.deferUntilReady && !this.transport.available) {
+      this.pendingDispatch = true;
+      this.update({ status: "awaiting_ready", goalId: "", pointName: this.task.points[this.state.index]?.name || "",
+        message: this.transport.unavailableReason || "等待导航端就绪后下发下一点。" });
+      return;
+    }
+    this.pendingDispatch = false;
     const point = this.task.points[this.state.index];
     if (!point) {
       this.completeCycle();
@@ -283,6 +307,11 @@ export class NavigationRunner {
         this.state.status !== "sending"
       )
         return;
+      if (result.retryWhenReady && this.transport.deferUntilReady) {
+        this.pendingDispatch = true;
+        this.update({ status: "awaiting_ready", goalId: "", message: result.message });
+        return;
+      }
       this.update({
         status: result.ok ? "running" : result.uncertain ? "unknown" : "failed",
         message: result.message,
@@ -304,6 +333,18 @@ export class NavigationRunner {
           message: `目标下发失败：${(error as Error).message}`,
         });
     }
+  }
+  /** 到点后只保留待派发意图，不生成编号；状态更新后再下发唯一目标。 */
+  private tryPendingDispatch() {
+    if (!this.pendingDispatch || this.disposed || this.haltAfterCurrent || this.state.status !== "awaiting_ready") return;
+    if (this.runSessionKey !== (this.transport.sessionKey || "")) {
+      this.pendingDispatch = false;
+      this.update({ status: "unknown", message: "导航连接或协议已变化，未向新目标机续发任务。" });
+      return;
+    }
+    if (!this.transport.available) return;
+    this.pendingDispatch = false;
+    void this.dispatch();
   }
   /** 下一轮只在完整一轮到达后计时；等待期间保持任务锁，取消不会再下发目标。 */
   private completeCycle() {
@@ -465,7 +506,9 @@ export class NavigationRunner {
       return { ok: false, message: "当前任务不可修改点位。" };
     const index = this.task.points.findIndex((item) => item.id === point.id);
     if (index < 0) return { ok: false, message: "运行快照中找不到该点位。" };
-    if (index !== this.state.index || this.waitingForCycle) {
+    if (point.heightNeedsReview || (this.task.planner === "pct" && !point.heightReference))
+      return { ok: false, message: "PCT 点位高度未核对，保留当前目标不变。" };
+    if (index !== this.state.index || this.waitingForCycle || this.pendingDispatch) {
       this.task.points[index] = { ...point };
       return { ok: true, message: "后续点位已更新，到达该点前使用新坐标。" };
     }
@@ -498,10 +541,10 @@ export class NavigationRunner {
     const previous = this.state.status;
     const allowed =
       command === "pause"
-        ? ["running", "waiting", "blocked", "unknown"].includes(previous)
+        ? ["running", "waiting", "awaiting_ready", "blocked", "unknown"].includes(previous)
         : command === "resume"
           ? previous === "paused"
-          : ["sending", "running", "paused", "blocked", "unknown", "executing", "waiting"].includes(
+          : ["sending", "running", "paused", "blocked", "unknown", "executing", "waiting", "awaiting_ready"].includes(
               previous,
             );
     if (!allowed) return;
@@ -518,7 +561,7 @@ export class NavigationRunner {
     this.update({ status: pending });
     try {
       // 已到达但暂停在点间时，没有机器人目标需要继续或取消。
-      const result = this.succeeded || this.waitingForCycle
+      const result = this.succeeded || this.waitingForCycle || this.pendingDispatch
         ? { ok: true, message: "" }
         : await this.transport.control(command, { runId, goalId });
       if (
@@ -562,11 +605,16 @@ export class NavigationRunner {
               : "任务已取消，未下发后续点位。",
       });
       if (command === "resume" && this.waitingForPoint) this.resumePointWait();
+      else if (command === "resume" && this.pendingDispatch) {
+        this.update({ status: "awaiting_ready" });
+        this.tryPendingDispatch();
+      }
       else if (command === "resume" && this.succeeded && !this.waitingForCycle) {
         if (this.pointActionPending) this.startPointAction();
         else this.advance();
       }
       if (command === "resume" && this.waitingForCycle) this.scheduleCycle();
+      if (command === "cancel") this.pendingDispatch = false;
     } catch (error) {
       if (
         this.disposed ||
@@ -592,6 +640,7 @@ export class NavigationRunner {
     const runId = this.state.runId;
     this.haltAfterCurrent = "cancel";
     this.stopPointAction();
+    this.pendingDispatch = false;
     if (isRunActive(this.state)) this.update({ status: "cancelling", message: "正在取消当前机器的导航目标。" });
     let result: CommandResult;
     try {
@@ -616,5 +665,6 @@ export class NavigationRunner {
     this.stopPointAction();
     this.unsubscribe();
     this.unsubscribeProgress?.();
+    this.unsubscribeAvailability?.();
   }
 }

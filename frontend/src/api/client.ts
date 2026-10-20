@@ -10,6 +10,7 @@ import type {
   NavRecordingSavePayload,
   RosTopicListResponse,
 } from "../types";
+import { loadRemoteSecrets } from "../lib/localSecrets";
 
 const API_BASE = "/api";
 
@@ -49,6 +50,46 @@ export async function runTool(
       // Keep fallback message.
     }
     throw new Error(detail);
+  }
+  return response.json();
+}
+
+export interface PctGenerateJob {
+  id: string;
+  status: "idle" | "running" | "success" | "error" | "canceled";
+  message: string;
+  logs: string[];
+  output_path: string;
+}
+
+async function pctGenerateHeaders(): Promise<Record<string, string>> {
+  const local = ["localhost", "127.0.0.1"].includes(window.location.hostname);
+  if (local) return { "Content-Type": "application/json" };
+  if (window.location.protocol !== "https:") throw new Error("局域网 PCT 生成须通过 HTTPS 页面访问");
+  const token = (await loadRemoteSecrets())?.accessToken;
+  if (!token) throw new Error("请先在平台设置保存局域网远程命令访问令牌");
+  return { "Content-Type": "application/json", "X-PCT-Access-Token": token };
+}
+
+/** PCD 切片页的独立长任务；后端持有进程，页面切换后仍可恢复进度。 */
+export async function pctGenerateRequest(method: "GET" | "POST", values?: Record<string, string>): Promise<PctGenerateJob> {
+  const response = await fetch(`${API_BASE}/tools/pcd_tile/pct-generate`, {
+    method, headers: await pctGenerateHeaders(),
+    ...(values ? { body: JSON.stringify(values) } : {}),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `PCT 生成请求失败：HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+export async function cancelPctGenerate(id: string): Promise<PctGenerateJob> {
+  const response = await fetch(`${API_BASE}/tools/pcd_tile/pct-generate/${encodeURIComponent(id)}/cancel`,
+    { method: "POST", headers: await pctGenerateHeaders() });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `PCT 取消失败：HTTP ${response.status}`);
   }
   return response.json();
 }
@@ -363,6 +404,182 @@ export interface NavOfflineMapRaycastResponse {
   distance_m?: number;
   confidence?: number;
   message: string;
+}
+
+export interface PctMapLayer {
+  points: number;
+  positions: Float32Array;
+  costs: Float32Array;
+  layers: Uint32Array;
+}
+
+export interface PctMapPreview {
+  session: string;
+  frame_id: string;
+  shape: [number, number, number];
+  resolution: number;
+  center: [number, number];
+  body_height: number;
+  cost_threshold: number;
+  source_file: string;
+  selected_layer: number | null;
+  maps: Record<"ground" | "traversable" | "ceiling", { points: number; bytes: number }>;
+  clouds: Record<"ground" | "traversable" | "ceiling", PctMapLayer>;
+}
+
+export interface NavPreviewJobStatus {
+  id: string;
+  kind: "pct" | "pcd";
+  state: "running" | "canceling" | "canceled" | "done" | "failed";
+  stage: string;
+  percent: number;
+  error: string;
+}
+
+const previewJobEndpoint = `${API_BASE}/tools/ros_nav_test/map-preview-jobs`;
+
+/** 长时间加载通过独立任务轮询，页面可在计算途中发取消请求。 */
+export async function startNavPreviewJob(kind: "pct" | "pcd", payload: Record<string, unknown>): Promise<NavPreviewJobStatus> {
+  const response = await fetch(`${previewJobEndpoint}/${kind}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+  });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `启动地图加载失败：HTTP ${response.status}`);
+  return response.json();
+}
+
+export async function getNavPreviewJob(id: string): Promise<NavPreviewJobStatus> {
+  const response = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}`);
+  if (!response.ok) throw new Error(`查询地图加载进度失败：HTTP ${response.status}`);
+  return response.json();
+}
+
+export async function cancelNavPreviewJob(id: string): Promise<void> {
+  const response = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+  if (!response.ok) throw new Error(`取消地图加载失败：HTTP ${response.status}`);
+}
+
+async function readPreviewResult(response: Response, onBytes?: (received: number, total: number) => void): Promise<ArrayBuffer> {
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `获取地图预览失败：HTTP ${response.status}`);
+  const total = Number(response.headers.get("content-length") || 0);
+  if (!response.body) return response.arrayBuffer();
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let received = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    received += value.byteLength;
+    onBytes?.(received, total);
+  }
+  const bytes = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return bytes.buffer;
+}
+
+export async function fetchNavPcdPreviewResult(id: string, signal: AbortSignal,
+  onBytes: (received: number, total: number) => void): Promise<NavOfflineMapPreviewResponse> {
+  const response = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/result`, { signal });
+  const bytes = await readPreviewResult(response, onBytes);
+  const result = JSON.parse(new TextDecoder().decode(bytes)) as NavOfflineMapPreviewResponse;
+  if (signal.aborted) throw new DOMException("地图加载已取消", "AbortError");
+  const activate = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/activate`, { method: "POST", signal });
+  if (!activate.ok) throw new Error(`激活离线点云拾取缓存失败：HTTP ${activate.status}`);
+  return result;
+}
+
+export async function fetchNavPctPreviewResult(id: string, signal: AbortSignal,
+  onProgress: (received: number, total: number) => void): Promise<PctMapPreview> {
+  const response = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/result`, { signal });
+  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || `获取 PCT 预览失败：HTTP ${response.status}`);
+  const meta = await response.json() as Omit<PctMapPreview, "clouds">;
+  const kinds = ["ground", "traversable", "ceiling"] as const;
+  const total = kinds.reduce((sum, kind) => sum + meta.maps[kind].bytes, 0);
+  let completed = 0;
+  const pairs: [typeof kinds[number], PctMapLayer][] = [];
+  for (const kind of kinds) {
+    const layer = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/layer/${kind}`, { signal });
+    const buffer = await readPreviewResult(layer, received => onProgress(completed + received, total));
+    pairs.push([kind, decodePctLayer(buffer, meta.maps[kind].points)]);
+    completed += buffer.byteLength;
+    onProgress(completed, total);
+  }
+  if (signal.aborted) throw new DOMException("地图加载已取消", "AbortError");
+  const activate = await fetch(`${previewJobEndpoint}/${encodeURIComponent(id)}/activate`, { method: "POST", signal });
+  if (!activate.ok) throw new Error(`激活 PCT 查格会话失败：HTTP ${activate.status}`);
+  return { ...meta, clouds: Object.fromEntries(pairs) as PctMapPreview["clouds"] };
+}
+
+/** 图层仅从 20 字节小端记录解码；全量地图仍留在后端。 */
+function decodePctLayer(buffer: ArrayBuffer, count: number): PctMapLayer {
+  if (buffer.byteLength !== count * 20) throw new Error("PCT 图层长度与元数据不符");
+  const view = new DataView(buffer);
+  const positions = new Float32Array(count * 3);
+  const costs = new Float32Array(count);
+  const layers = new Uint32Array(count);
+  for (let i = 0; i < count; i++) {
+    const offset = i * 20;
+    const values = [0, 4, 8, 12, 16].map(delta => view.getFloat32(offset + delta, true));
+    if (!values.every(Number.isFinite) || !Number.isInteger(values[4]) || values[4] < 0)
+      throw new Error("PCT 图层记录无效");
+    positions.set(values.slice(0, 3), i * 3);
+    costs[i] = values[3];
+    layers[i] = values[4];
+  }
+  return { points: count, positions, costs, layers };
+}
+
+export async function loadPctMapPreview(path: string, bodyHeight: number, maxPoints = 100000,
+  layer: number | null = null): Promise<PctMapPreview> {
+  const endpoint = `${API_BASE}/tools/ros_nav_test/pct-map`;
+  const response = await fetch(endpoint, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path, body_height: bodyHeight, max_points: maxPoints, layer }),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    if (response.status === 405)
+      throw new Error(`POST ${endpoint} 返回 405；请确认页面代理连接的是已更新的 ROS Platform 后端，并重启旧后端进程。`);
+    throw new Error(error.detail || `PCT 缓存加载失败：HTTP ${response.status}`);
+  }
+  const meta = await response.json() as Omit<PctMapPreview, "clouds">;
+  const kinds = ["ground", "traversable", "ceiling"] as const;
+  const pairs = await Promise.all(kinds.map(async kind => {
+    const result = await fetch(`${API_BASE}/tools/ros_nav_test/pct-map/${meta.session}/${kind}`);
+    if (!result.ok) throw new Error(`PCT ${kind} 图层获取失败：HTTP ${result.status}`);
+    return [kind, decodePctLayer(await result.arrayBuffer(), meta.maps[kind].points)] as const;
+  }));
+  return { ...meta, clouds: Object.fromEntries(pairs) as PctMapPreview["clouds"] };
+}
+
+export async function raycastPctMap(session: string, origin: number[], direction: number[]): Promise<{
+  hit: boolean; x?: number; y?: number; z?: number; body_z?: number; layer?: number; message?: string;
+}> {
+  const response = await fetch(`${API_BASE}/tools/ros_nav_test/pct-map/${session}/raycast`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ origin, direction }),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `PCT 射线查询失败：HTTP ${response.status}`);
+  }
+  return response.json();
+}
+
+/** 前端选中可见 PCT 样本后，按对应层从全量缓存取精确机体高度。 */
+export async function queryPctMapCell(session: string, x: number, y: number, layer: number): Promise<{
+  hit: boolean; x?: number; y?: number; z?: number; body_z?: number; layer?: number; message?: string;
+}> {
+  const response = await fetch(`${API_BASE}/tools/ros_nav_test/pct-map/${session}/cell`, {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ x, y, layer }),
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `PCT 格点查询失败：HTTP ${response.status}`);
+  }
+  return response.json();
 }
 
 export interface ImuCalibrationTopicInfo {

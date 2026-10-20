@@ -20,8 +20,12 @@ import {
   validateMappingConfig,
   type MappingConfig,
   type MappingSnapshot,
+  type GridImage,
+  type MappingGridStatus,
   type FilterSpec,
+  type MappingClipBounds,
 } from "../lib/mapping/model";
+import { decodeMappingGridStatus } from "../lib/mapping/occupancyPreview";
 import { encodePgm } from "../lib/mapping/grid";
 import { decodeMappingPose, decodeMappingPath } from "../lib/mapping/messages";
 import { encodePcd, encodeMapYaml } from "../lib/mapping/export";
@@ -54,6 +58,10 @@ export function useMapping(
   }
   const snapshot = shallowRef<MappingSnapshot | null>(null),
     path = shallowRef(new Float32Array());
+  const liveGrid = shallowRef<GridImage | null>(null);
+  const gridStatus = shallowRef<MappingGridStatus | null>(null);
+  const lastGridAt = ref(0);
+  const skippedGridSnapshots = ref(0);
   const pose = shallowRef<MappingPose | null>(null);
   const lastOdomAt = ref(0);
   const lastPathAt = ref(0);
@@ -76,21 +84,56 @@ export function useMapping(
     pointSize: 0.06,
     color: "#587f78",
   });
-  const display = reactive({ budget: 60000, adaptive: true, nearRadiusFactor: 1.5, nearShare: .75 });
+  const display = reactive({ budget: 300000, adaptive: true, nearRadiusFactor: 1.5, nearShare: .75 });
+  const displayLimit = computed(() => Math.min(5000000, Math.max(1000, Math.round(Number(display.budget) || 300000))));
+  const displayLoad = reactive({ paused: false, scanning: false, shown: 0, visibleCount: 0, overBudget: false });
   const archiveRealtime = ref(true);
   try {
     const saved = JSON.parse(localStorage.getItem("ros-platform.mapping-display.v1") || "null");
-    if (saved && Number.isInteger(saved.budget) && saved.budget >= 1000 && saved.budget <= 300000 &&
+    if (saved && Number.isInteger(saved.budget) && saved.budget >= 1000 && saved.budget <= 5000000 &&
       typeof saved.adaptive === "boolean" && Number.isFinite(saved.nearRadiusFactor) && saved.nearRadiusFactor >= .1 && saved.nearRadiusFactor <= 10 &&
       Number.isFinite(saved.nearShare) && saved.nearShare >= 0 && saved.nearShare <= 1) Object.assign(display, saved);
     archiveRealtime.value = localStorage.getItem("ros-platform.mapping-archive.v1") !== "false";
   } catch { /* 配置损坏时使用安全默认值。 */ }
   const offlineSession = ref("");
+  const clipBounds = shallowRef<MappingClipBounds | null>(null);
+  const clipOriginal = shallowRef<MappingClipBounds | null>(null);
+  const clipPanelOpen = ref(false);
+  function initializeClip(points: Float32Array, bounds?: MappingSnapshot["bounds"]) {
+    if (clipOriginal.value || (!bounds && !points.length)) return;
+    const extents = bounds ? [...bounds] : [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    if (!bounds) for (let i = 0; i < points.length; i += 3) {
+      for (let axis = 0; axis < 3; axis++) {
+        extents[axis] = Math.min(extents[axis], points[i + axis]);
+        extents[axis + 3] = Math.max(extents[axis + 3], points[i + axis]);
+      }
+    }
+    if (!extents.every(Number.isFinite)) return;
+    const initial: MappingClipBounds = { min: [extents[0], extents[1], extents[2]], max: [extents[3], extents[4], extents[5]] };
+    clipOriginal.value = initial;
+    clipBounds.value = structuredClone(initial);
+  }
+  function setClipBounds(bounds: MappingClipBounds) {
+    const original = clipOriginal.value;
+    if (!original || bounds.min.length !== 3 || bounds.max.length !== 3) return;
+    if (bounds.min.some((value, axis) => !Number.isFinite(value) || !Number.isFinite(bounds.max[axis]) ||
+      value < original.min[axis] || bounds.max[axis] > original.max[axis] || value > bounds.max[axis])) return;
+    clipBounds.value = { min: [...bounds.min] as MappingClipBounds["min"], max: [...bounds.max] as MappingClipBounds["max"] };
+  }
+  function resetClipBounds() {
+    if (clipOriginal.value) clipBounds.value = structuredClone(clipOriginal.value);
+  }
+  function activeClipSelection(): MappingClipBounds | undefined {
+    const current = clipBounds.value, original = clipOriginal.value;
+    if (!current || !original || current.min.every((v, i) => v === original.min[i] && current.max[i] === original.max[i])) return;
+    return structuredClone(current);
+  }
   const originalPoints = ref(0);
   const archiveWarning = ref("");
   const totalPoints = computed(() => offlineSession.value && originalPoints.value ? originalPoints.value : (snapshot.value?.points.length || 0) / 3);
   let cameraPosition: [number, number, number] = [0, 0, 0];
   let cameraDistance = 0;
+  let cameraMatrix: number[] | null = null;
   let sampleTimer: number | undefined;
   let liveDisplayTimer: number | undefined;
   let resampling = false;
@@ -103,38 +146,53 @@ export function useMapping(
   let archiveFinalizing = false;
   function displayQuery(): OfflineDisplayQuery {
     return {
-      budget: Math.min(300000, Math.max(1000, Math.round(Number(display.budget) || 60000))),
+      budget: Math.min(1000000, Math.max(1000, Math.round(Number(display.budget) || 300000))),
       camera: cameraPosition,
       radius: display.adaptive ? Math.min(100000, Math.max(0, cameraDistance * Number(display.nearRadiusFactor))) : 0,
       nearShare: Math.min(1, Math.max(0, Number(display.nearShare) || 0)),
     };
   }
+  /** 离线会话使用视锥精确查询；实时预览仍沿用轻量采样配置。 */
+  function offlineDisplayQuery(): OfflineDisplayQuery {
+    return { ...displayQuery(), budget: displayLimit.value, ...(cameraMatrix ? { matrix: cameraMatrix } : {}) };
+  }
+  function pauseDisplayLoading() { displayLoad.paused = true; sampleRevision++; clearTimeout(sampleTimer); }
+  function resumeDisplayLoading() {
+    displayLoad.paused = false;
+    scheduleSample();
+  }
   function acceptOfflineSample(sample: OfflineSample) {
     if (sample.sessionId !== offlineSession.value) return;
     originalPoints.value = sample.totalPoints;
     const previous = snapshot.value;
+    displayLoad.visibleCount = sample.visibleCount ?? sample.points.length / 3;
+    displayLoad.overBudget = !!sample.overBudget;
+    displayLoad.shown = sample.overBudget ? 0 : sample.points.length / 3;
     snapshot.value = {
-      points: sample.points, bounds: sample.bounds, grid: previous?.grid || null, frames: previous?.frames || 0,
+      points: sample.points, renderPoints: sample.points, repairPoints: sample.repairPoints, bounds: sample.bounds, grid: previous?.grid || null, frames: previous?.frames || 0,
       unsynced: previous?.unsynced || 0, clipped: previous?.clipped || 0,
       limited: false, preview: sample.preview, undo: sample.undo, redo: sample.redo,
     };
+    initializeClip(sample.points, sample.bounds);
   }
-  /** 相机停止变化后才请求新样本，避免大文件扫描与拖动帧率相互争抢。 */
+  /** 相机停止变化后才扫描原始 PCD；超预算由服务端拒绝返回截断点云。 */
   function scheduleSample() {
     clearTimeout(sampleTimer);
-    if (!offlineReady.value || !offlineSession.value) return;
+    if (!offlineReady.value || !offlineSession.value || displayLoad.paused) return;
     sampleTimer = window.setTimeout(async () => {
       if (busy.value || resampling) { resamplePending = true; return; }
       const id = offlineSession.value;
       const revision = sampleRevision;
       resampling = true;
+      displayLoad.scanning = true;
       try {
-        const sample = await sampleOfflinePcd(id, displayQuery());
-        if (revision === sampleRevision && !busy.value) acceptOfflineSample(sample);
+        const sample = await sampleOfflinePcd(id, offlineDisplayQuery());
+        if (revision === sampleRevision && !busy.value && !displayLoad.paused) acceptOfflineSample(sample);
       }
       catch (error) { if (id === offlineSession.value) message.value = `视图刷新失败：${(error as Error).message}`; }
       finally {
         resampling = false;
+        displayLoad.scanning = false;
         if (resamplePending) { resamplePending = false; scheduleSample(); }
       }
     }, 900);
@@ -144,20 +202,34 @@ export function useMapping(
     if (!worker || offlineReady.value) return;
     liveDisplayTimer = window.setTimeout(() => worker?.postMessage({ type: "display", display: displayQuery() }), 500);
   }
-  function setCamera(position: [number, number, number], distance: number) {
+  function setCamera(position: [number, number, number], distance: number, matrix: number[]) {
     cameraPosition = position;
     cameraDistance = Number.isFinite(distance) ? distance : 0;
+    if (matrix.length === 16 && matrix.every(Number.isFinite)) cameraMatrix = matrix;
+    sampleRevision++;
     scheduleSample();
     scheduleLiveDisplay();
   }
   watch(display, () => {
     localStorage.setItem("ros-platform.mapping-display.v1", JSON.stringify(display));
+    sampleRevision++;
     scheduleSample();
     scheduleLiveDisplay();
   });
   watch(archiveRealtime, value => localStorage.setItem("ros-platform.mapping-archive.v1", String(value)));
+  const grid = computed<GridImage | null>(() => {
+    if ((sessionConfig?.gridSource || config.gridSource) === "topic") return liveGrid.value;
+    const local = snapshot.value?.grid;
+    return local ? { width: local.size, height: local.size, resolution: local.resolution,
+      originX: local.originX, originY: local.originY, z: local.minZ - .02,
+      cells: local.cells, sampled: false } : null;
+  });
+  const repairDraft = ref<import("../lib/mapping/model").RepairDraft | null>(null);
   const visual = computed(() => ({
+    repairDraft: repairDraft.value,
+    clipBounds: clipBounds.value,
     snapshot: snapshot.value,
+    grid: grid.value,
     path: path.value,
     pose: pose.value,
     poseStale: running.value && now.value - lastOdomAt.value > 3000,
@@ -167,6 +239,9 @@ export function useMapping(
     cloud: !lastCloudAt.value ? "等待点云" : now.value - lastCloudAt.value > 3000 ? "点云断流" : "点云接收中",
     odom: !lastOdomAt.value ? "等待里程计" : now.value - lastOdomAt.value > 3000 ? "里程计断流" : "里程计接收中",
     path: !lastPathAt.value ? "尚无轨迹更新（静止时可能不发布）" : `轨迹 ${path.value.length / 3} 点（整条替换）`,
+    grid: (sessionConfig?.gridSource || config.gridSource) !== "topic" ? "浏览器射线栅格" :
+      !lastGridAt.value ? "等待建图端栅格" : now.value - lastGridAt.value > 5000 ? "栅格快照中断" :
+        grid.value?.sampled ? "建图端栅格 · 显示已抽样" : "建图端栅格已更新",
   }));
   const status = computed(() =>
     !running.value
@@ -183,6 +258,9 @@ export function useMapping(
   );
   let worker: Worker | null = null,
     adapter: RosLiveAdapter | null = null;
+  let gridWorker: Worker | null = null;
+  let gridInFlight = false;
+  let gridEpoch = 0;
   let unsubscribe: (() => void)[] = [];
   let sessionConfig: MappingConfig | null = null;
   let previewSpec: FilterSpec | null = null;
@@ -190,6 +268,25 @@ export function useMapping(
   let importSerial = 0;
   let startSerial = 0;
   const history = ref<string[]>([]);
+  /** 建图端快照只在后台线程解码，较慢设备跳过中间版本而非阻塞主视图。 */
+  function ensureGridWorker() {
+    if (gridWorker) return gridWorker;
+    gridWorker = new Worker(new URL("../lib/mapping/occupancyPreview.worker.ts", import.meta.url), { type: "module" });
+    gridWorker.onmessage = ({ data }) => {
+      gridInFlight = false;
+      if (data.epoch !== gridEpoch || !running.value) return;
+      if (data.type === "error") { message.value = `建图端栅格快照无效：${data.message}`; return; }
+      liveGrid.value = data.grid;
+      lastGridAt.value = Date.now();
+    };
+    gridWorker.onerror = event => {
+      gridInFlight = false;
+      gridWorker?.terminate();
+      gridWorker = null;
+      message.value = `栅格预览线程失败：${event.message}`;
+    };
+    return gridWorker;
+  }
   function ensureWorker() {
     if (worker) return worker;
     worker = new Worker(
@@ -202,6 +299,8 @@ export function useMapping(
           ? { ...snapshot.value, grid: data.snapshot.grid, frames: data.snapshot.frames,
               unsynced: data.snapshot.unsynced, clipped: data.snapshot.clipped } as MappingSnapshot
           : data.snapshot;
+        if (!running.value && (!offlineSession.value || offlineReady.value))
+          initializeClip(data.snapshot.points, data.snapshot.bounds);
         if (!archiveFinalizing) busy.value = false;
       }
       if (data.type === "cloudReady") cloudInFlight.value = false;
@@ -236,6 +335,9 @@ export function useMapping(
     adapter?.disconnect();
     adapter = null;
     connected.value = false;
+    gridWorker?.terminate();
+    gridWorker = null;
+    gridInFlight = false;
   }
   async function start() {
     if (starting || running.value) return;
@@ -265,13 +367,21 @@ export function useMapping(
         "ros-platform.mapping.v1",
         JSON.stringify(sessionConfig),
       );
-      command("reset", { config: sessionConfig });
+      command("reset", { config: {
+        ...sessionConfig,
+        grid: { ...sessionConfig.grid, enabled: sessionConfig.gridSource === "local" && sessionConfig.grid.enabled },
+      } });
       scheduleLiveDisplay();
       path.value = new Float32Array();
       pose.value = null;
       lastOdomAt.value = lastPathAt.value = 0;
       dropped.value = 0;
       lastCloudAt.value = 0;
+      liveGrid.value = null;
+      gridStatus.value = null;
+      lastGridAt.value = 0;
+      skippedGridSnapshots.value = 0;
+      gridEpoch++;
       history.value = [];
       imported.value = false;
       running.value = true;
@@ -327,14 +437,54 @@ export function useMapping(
           { throttleRateMs: 500, queueLength: 1 },
         ),
       );
+      if (sessionConfig.gridSource === "topic") {
+        unsubscribe.push(adapter.subscribe(sessionConfig.gridStatusTopic, "std_msgs/msg/String", m => {
+          if (!running.value) return;
+          try {
+            const next = decodeMappingGridStatus(m);
+            if (next.frame_id.replace(/^\//, "") !== sessionConfig?.gridFrame.replace(/^\//, ""))
+              throw Error(`建图端状态坐标系 ${next.frame_id} 与配置不一致`);
+            const previous = gridStatus.value;
+            if (previous && previous.session_id !== next.session_id) {
+              gridEpoch++;
+              liveGrid.value = null;
+              void stop().then(() => { message.value = "建图端已切换会话；为避免混合两轮点云，请新建接收任务"; });
+              return;
+            }
+            if (previous && next.reset_count !== previous.reset_count) {
+              gridEpoch++;
+              liveGrid.value = null;
+              lastGridAt.value = 0;
+            }
+            gridStatus.value = next;
+            if (next.width === 0 || next.height === 0) liveGrid.value = null;
+            if (next.state === "failed") message.value = `建图端栅格失败：${next.error || "请查看 ROS 日志"}`;
+          } catch (error) { message.value = `建图端栅格状态无效：${(error as Error).message}`; }
+        }, { throttleRateMs: 500, queueLength: 1 }));
+        unsubscribe.push(adapter.subscribe(sessionConfig.gridTopic, "nav_msgs/msg/OccupancyGrid", m => {
+          if (!running.value) return;
+          // 二维重置状态已清屏时，丢弃可能晚到的旧非空快照。
+          if (gridStatus.value && gridStatus.value.width === 0 && Number(m?.info?.width) > 0) return;
+          if (gridInFlight) { skippedGridSnapshots.value++; return; }
+          gridInFlight = true;
+          try {
+            ensureGridWorker().postMessage({ message: m, frame: sessionConfig!.gridFrame,
+              z: (gridStatus.value?.min_z ?? sessionConfig!.grid.minZ) - .02, epoch: gridEpoch });
+          } catch (error) {
+            gridInFlight = false;
+            message.value = `建图端栅格无法交给预览线程：${(error as Error).message}`;
+          }
+        }, { throttleRateMs: 500, queueLength: 1 }));
+      }
       const sessionAdapter = adapter;
       void adapter.connect().catch((e) => {
         if (adapter === sessionAdapter) {
           void stop().then(() => { message.value = `建图连接失败：${e.message}；${archiveWarning.value || "请检查归档点数"}`; });
         }
       });
-      message.value =
-        config.cloudMode === "map"
+      message.value = sessionConfig.gridSource === "topic"
+        ? "正在接收建图端完整栅格快照；三维点云与轨迹独立显示。"
+        : config.cloudMode === "map"
           ? "接收完整地图；累计地图不用于射线清空。"
           : "接收逐帧点云，同步位姿后更新射线栅格。";
     } catch (e) {
@@ -358,13 +508,14 @@ export function useMapping(
       busy.value = true;
       message.value = "正在封存原始点云并生成预览…";
       try {
-        const result = await stopLiveArchive(id, displayQuery());
+        const result = await stopLiveArchive(id, offlineDisplayQuery());
+        offlineReady.value = true;
         acceptOfflineSample(result.sample);
         if (result.status.error || !result.status.frames)
           archiveWarning.value = `实时归档不完整：${result.status.error || "未收到点云帧"}`;
-        offlineReady.value = true;
         message.value = archiveWarning.value || "完整点云已封存；显示点数不限制原始编辑与导出。";
       } catch (error) {
+        offlineReady.value = false;
         archiveWarning.value = `完整归档未成功：${(error as Error).message}`;
         message.value = archiveWarning.value;
       } finally { archiveFinalizing = false; busy.value = false; }
@@ -391,8 +542,14 @@ export function useMapping(
     offlineSession.value = "";
     originalPoints.value = 0;
     offlineReady.value = false;
+    Object.assign(displayLoad, { paused: false, scanning: false, shown: 0, visibleCount: 0, overBudget: false });
     archiveFinalizing = false;
     archiveWarning.value = "";
+    liveGrid.value = null;
+    gridStatus.value = null;
+    lastGridAt.value = 0;
+    skippedGridSnapshots.value = 0;
+    gridEpoch++;
     release();
     running.value = false;
     worker?.terminate();
@@ -400,6 +557,9 @@ export function useMapping(
     busy.value = false;
     cloudInFlight.value = false;
     snapshot.value = null;
+    clipBounds.value = null;
+    clipOriginal.value = null;
+    clipPanelOpen.value = false;
     path.value = new Float32Array();
     pose.value = null;
     lastOdomAt.value = lastPathAt.value = lastCloudAt.value = 0;
@@ -412,7 +572,13 @@ export function useMapping(
   }
   function preview(spec: FilterSpec) {
     if (running.value || busy.value) return;
-    previewSpec = spec;
+    if (spec.kind === "surfaceRepair" && (!offlineReady.value || !offlineSession.value)) {
+      message.value = "地表修补需要完整点云会话，请先导入 PCD 或结束完整归档";
+      return;
+    }
+    const selection = activeClipSelection();
+    const effectiveSpec = selection ? { ...spec, selection } as FilterSpec : spec;
+    previewSpec = effectiveSpec;
     if (offlineReady.value && offlineSession.value) {
       sampleRevision++;
       if (spec.kind === "polygon") {
@@ -424,23 +590,23 @@ export function useMapping(
       message.value = spec.kind === "sor" || spec.kind === "radius"
         ? "正在对完整点云建立空间索引并执行邻域滤波…"
         : "正在处理完整点云…";
-      void previewOfflinePcd(id, spec, displayQuery()).then(sample => {
+      void previewOfflinePcd(id, effectiveSpec, offlineDisplayQuery()).then(sample => {
         acceptOfflineSample(sample);
         if (id === offlineSession.value)
-          message.value = `完整点云处理预览已就绪：保留 ${sample.totalPoints.toLocaleString()} 点；确认后才会替换原始编辑阶段。`;
+          message.value = sample.repair ? `修补预览：新增 ${sample.repair.added} 点；参考 ${sample.repair.support} 点，内点比例 ${(sample.repair.inlier_ratio * 100).toFixed(1)}%，拟合误差 ${(sample.repair.rmse * 1000).toFixed(1)} mm。青色为新增点样本，确认后才合并。` : `完整点云处理预览已就绪：保留 ${sample.totalPoints.toLocaleString()} 点；确认后才会替换原始编辑阶段。`;
       })
         .catch(error => { message.value = `处理失败：${error.message}`; })
         .finally(() => { busy.value = false; if (resamplePending) scheduleSample(); });
       return;
     }
-    command("preview", { spec });
+    command("preview", { spec: effectiveSpec });
   }
   function edit(type: "apply" | "discard" | "undo" | "redo") {
     if (running.value || busy.value) return;
     if (offlineReady.value && offlineSession.value) {
       sampleRevision++;
       busy.value = true;
-      void editOfflinePcd(offlineSession.value, type, displayQuery()).then(acceptOfflineSample)
+      void editOfflinePcd(offlineSession.value, type, offlineDisplayQuery()).then(acceptOfflineSample)
         .catch(error => { message.value = `编辑失败：${error.message}`; })
         .finally(() => { busy.value = false; if (resamplePending) scheduleSample(); });
     } else command(type);
@@ -465,10 +631,11 @@ export function useMapping(
       if (compressed && file.size > 100 * 1024 * 1024)
         throw Error("大文件 binary_compressed 尚不支持流式编辑，请先转为 binary PCD");
       if (!compressed) {
+        if (!cameraMatrix) throw Error("三维视图尚未就绪，无法确定当前视野；请稍候重试导入");
         importAbort = new AbortController();
         let sample: OfflineSample | null = null;
         try {
-          sample = await importOfflinePcd(file, importAbort.signal);
+          sample = await importOfflinePcd(file, importAbort.signal, offlineDisplayQuery());
         } catch (backendError) {
           if (disposed || serial !== importSerial) return;
           if (file.size > 100 * 1024 * 1024) throw backendError;
@@ -486,7 +653,9 @@ export function useMapping(
           hasSession.value = true;
           imported.value = true;
           busy.value = false;
-          message.value = `已保留原始 XYZ ${sample.totalPoints.toLocaleString()} 点；主视图显示 ${sample.points.length / 3} 点。离线 PCD 不含射线历史。`;
+          message.value = sample.overBudget
+            ? `已保留原始 XYZ ${sample.totalPoints.toLocaleString()} 点；当前视野 ${sample.visibleCount?.toLocaleString()} 点超过保护上限，请缩小视野或调整上限。`
+            : `已保留原始 XYZ ${sample.totalPoints.toLocaleString()} 点；当前视野完整显示 ${displayLoad.shown.toLocaleString()} 点。离线 PCD 不含射线历史。`;
           scheduleSample();
           return;
         }
@@ -560,6 +729,10 @@ export function useMapping(
       }
       download(`${name}.pcd`, Uint8Array.from(encodePcd(s.points)).buffer);
     } else if (kind === "pgm" || kind === "yaml") {
+      if (sessionConfig?.gridSource === "topic") {
+        message.value = "权威 PGM/YAML 由建图端保存；请从该会话的 map.yaml 与 raster 目录获取完整文件";
+        return;
+      }
       if (!s.grid || !s.grid.cells.some((v) => v !== 205)) {
         message.value = "尚无有效同步射线观测，不能导出导航栅格";
         return;
@@ -588,7 +761,9 @@ export function useMapping(
             clipped: s.clipped,
             limited: s.limited,
             history: history.value,
-            gridSource: "原始同步扫描，点云编辑不改写射线证据",
+            gridSource: sessionConfig?.gridSource === "topic" ? "建图端权威栅格预览；浏览器不导出抽样图" :
+              "原始同步扫描，点云编辑不改写射线证据",
+            gridStatus: gridStatus.value,
             pointFields: "XYZ only",
           },
           null,
@@ -636,6 +811,9 @@ export function useMapping(
     config,
     message,
     snapshot,
+    grid,
+    gridStatus,
+    skippedGridSnapshots,
     path,
     running,
     busy,
@@ -644,12 +822,22 @@ export function useMapping(
     imported,
     importing,
     display,
+    displayLimit,
+    displayLoad,
+    pauseDisplayLoading,
+    resumeDisplayLoading,
     archiveRealtime,
     archiveWarning,
     totalPoints,
     offlineSession,
     offlineReady,
     originalPoints,
+    repairDraft,
+    clipBounds,
+    clipOriginal,
+    clipPanelOpen,
+    setClipBounds,
+    resetClipBounds,
     setCamera,
     view,
     visual,

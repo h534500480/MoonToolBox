@@ -291,6 +291,16 @@ console.log(
   assert.equal(h.runner.state.completed, 0);
 }
 {
+  const h = harness(), task = { ...makeTask(), planner: "pct",
+    points: makeTask().points.map(point => ({ ...point, heightReference: "ground" })) };
+  await h.runner.start(task);
+  const result = await h.runner.updatePoint({ ...task.points[0], heightNeedsReview: true });
+  assert.equal(result.ok, false, "高度未核对时不能先取消当前目标");
+  assert.equal(h.sent.length, 1);
+  assert.equal(h.runner.state.status, "running");
+  h.runner.dispose();
+}
+{
   const h = harness({ control: () => ({ ok: false, uncertain: true, message: "超时" }) });
   await h.runner.start(makeTask());
   assert.equal((await h.runner.updatePoint({ ...makeTask().points[0], x: 17 })).ok, false);

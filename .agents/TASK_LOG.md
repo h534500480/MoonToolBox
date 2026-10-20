@@ -1,5 +1,75 @@
 # 任务日志
 
+## 2026-10-14 移植 PCT CPU 层析生成模式
+
+- 目标：将已实现的 C++ CPU 层析核心移入当前项目，在 PCD 切片板块提供 CPU/CUDA 模式切换，不运行时依赖 `ros_loc_nav`。
+- 文件：`cpp/src/pct_tomogram_cpu/{pct_tomogram_cpu.cpp,README.md}`、`cpp/CMakeLists.txt`、`backend/app/services/pct_cpu_backend.py`、`backend/app/services/pct_tomogram_{worker,jobs}.py`、`backend/app/catalog.py`、`backend/requirements-pct-cpu.txt`、`backend/requirements-pct-cuda.txt`、`frontend/src/pages/MappingPage.vue`、`frontend/src/styles.css`、`tests/test_pct_cpu_generation.py`、`tests/test_pct_tomogram_jobs.py`、`docs/PCT_GENERATION.md`、`docs/WEB_ARCHITECTURE.md`、项目地图和本日志。
+- 变更：移植原版 CPU 核心的 C ABI；当前项目用 Open3D 逐片两遍读取 PCD、分批累计，避免引入 ROS/PCL 构建依赖。CPU 为页面默认模式，额外可调线程和栅格预算；两种模式统一五通道 pickle 及覆盖/取消流程。
+- 验证与限制：MSVC Release 原生库编译成功，小型 ASCII PCD 的真实 CPU 生成及预览通过，PCT 共 9 个测试、前端类型检查通过。多 GB 地图性能和真实导航加载尚未验证；单个 PCD 分片仍需放入内存。独立发行包未打包 PCT 工作进程，暂不支持 CPU/CUDA 生成。
+
+## 2026-10-14 PCT CUDA 开发环境依赖
+
+- 目标：把 Open3D/CuPy 依赖声明补入当前项目，并验证本机 GPU 可用。
+- 文件：`backend/requirements-pct-cuda.txt`、`docs/PCT_GENERATION.md`、项目地图和本日志；依赖安装在已忽略的 `.venv`，不纳入版本控制。
+- 变更：新增 CUDA 13 专用可选依赖清单，避免普通后端安装强制拉取 GPU 运行时。本机 Python 3.13 虚拟环境已装 Open3D 0.20.0、CuPy 14.2.0 和 CUDA 13 组件。
+- 验证与限制：Open3D/CuPy 导入、1 个 GPU 设备识别及 1024 元素求和通过，PCT 相关 8 个测试通过；完整 PCD→pickle 尚未验证。独立发行包仍未集成 CUDA 工作进程。NVIDIA/CuPy/Open3D 主目录占用约 1.69 GiB；pip 缓存位于用户目录，不能把其既有内容全计为本次安装。
+
+## 2026-10-14 PCD 切片接入原版 PCT CUDA 生成
+
+此条记录描述首次外部路径方案；当日后续“PCT 生成器内置到当前后端”已取代该运行方式。
+
+- 目标：在 PCD 切片板块提供独立的 pickle 生成操作，沿用当前平台后端的服务职责划分，不修改外部 ROS/PCT 工程。
+- 修改文件：`backend/app/catalog.py`、`backend/app/api/routes.py`、新增 `backend/app/services/pct_tomogram_jobs.py`、`frontend/src/pages/MappingPage.vue`、`frontend/src/api/client.ts`、`frontend/src/styles.css`、`tests/test_pct_tomogram_jobs.py`、`docs/PCT_GENERATION.md`、`docs/WEB_ARCHITECTURE.md`、项目地图和本日志。
+- 变更：独立任务使用导航工程现有 `prepare_pct_map.py --backend cuda` 调用原版 CuPy Tomogram/kernels；支持单 PCD 或切片目录、参数配置、日志/状态恢复、取消、默认不覆盖。生成目标为所选输出目录 `pct/tomogram.pickle`，临时配置在结束时清理。局域网生成沿用远程命令令牌及 HTTPS 限制。
+- 兼容性与限制：不改现有 PCD 切片 CLI 和既有任务；原版源码及导航脚本为运行时只读依赖，执行机必须具备 CUDA Python、Open3D/CuPy 且能访问输入/输出路径；当前默认 Python 缺少 CuPy/Open3D，未运行真实 GPU 生成。单测、前端类型检查和构建通过；真实大图性能、Windows 发行版 CUDA 环境及导航端文件部署尚未验证。不提交、不推送。
+
+## 2026-10-14 PCT pickle 生成能力只读核对
+
+- 目标：确认外部 `PCT_planner` 的生成逻辑能否集成到当前平台，不改外部 ROS 工程。
+- 修改文件：仅本任务日志；平台业务代码、外部工程和地图文件均未修改。
+- 已确认：原 `tomography.py` 从 PCD 经 CuPy/CUDA 生成五通道 `[5,layer,nx,ny]`，序列化 `data/resolution/center/slice_h0/slice_dh`；当前导航项目另有 `prepare_pct_map.py`，默认以 PCL+C++ CPU 分片处理并附加 `frame_id/source_fingerprint`，带内存预算、缓存复用和原子写入。当前平台已具备 pickle 读取和 PCD 完整阶段文件，但没有层析生成器或其原生依赖。
+- 结论与限制：可在平台后端集成，优先复用当前导航项目的 CPU 算法语义，并用平台现有 PCDReader 适配输入，避免浏览器计算或直接依赖外部工作区路径；需评估 GPLv2 复制许可、Windows 发行构建、全量点云与裁剪编辑副本选择。尚未实施、编译或验证生成结果与导航端逐值一致。
+
+## 2026-10-14 实际 PCT pickle 地面保留核验
+
+- 目标：按用户提供的原始 tiles、实际 `C:/Users/Admin/Downloads/tomogram.pickle` 和同高度叠加图，区分栅格合并、层简化和前端抽样的影响，并说明生成参数作用。
+- 已确认：真实 CPU 缓存形状为 `[5,3,596,538]`，实际参数为当前 0.10m/0.5m 默认值；三层五通道与源 tiles 按当前 CPU 源码规则复算的结果逐值及 NaN 掩码完全一致。原始切片 `[0,13,16]` 被保留，承载真实低处地表的第7切片被剔除；第一层只有2个地表记录格。
+- 同高度核对：在分析窗口 Z=-0.95..-0.50m，原 PCD 去重后有23358个0.10m格，适当地表切片在简化前有20849格，完整实际缓存只剩5217格；按当前默认“全部层、每图10万点”读取，预览只剩3412个不同XY格。该窗口不宣称等于截图精确裁剪值，但其他相邻高度窗口也显示生成阶段约77%原格没有对应高度的地表记录。
+- 参数结论：原示例 ground_h 是场景手动配置，当前生成入口尚未暴露对应参数。resolution、slice_dh 直接改变几何；代价/膨胀参数通过层简化间接影响地表保留。前端地表不按代价删点，只着色并抽样；运行时 body_height/cost_threshold/layer_tolerance 不会补回缓存中已丢失的地表层。
+- 修改文件：仅本日志；在外部分析目录新增实际缓存核验脚本、JSON和三阶段对照图。源 tiles、用户 pickle、平台及 ROS 业务源码、参数未改。
+- 验证与限制：真实缓存只读核验和平台默认读取复现通过，缓存 SHA256 不变；原 CuPy/CUDA 对照和实机导航尚未验证。此次实际缓存结果补充并取代先前“未读取现场 pickle”的限制，不能继续只以原始点云稀疏解释红蓝差异。未提交、推送或下发导航命令。
+
+## 2026-10-14 PCT 地面预览稀疏排查
+
+- 目标：区分前端 tomogram 地表显示抽样与规划地图实际缺地面，判断是否影响 PCT 通行。
+- 已确认：PCT 预览每图最多 100000 点，按缓存层分配；地表图保留有限地面，阻塞格只着色、不因代价被删除。占据网格和渲染模式另有总计 100000 个 voxel 的显示预算；精确查格与机器人规划使用全量缓存。
+- 外部源码依据：当前 Super-LIO 建图配置开启地图过滤，最终 PCD 保存采用 0.25 m 体素；PCT 默认使用 0.10 m 栅格，生成器未实现地表补洞，在线搜索禁止缺地表格。若现场地图由该保存配置生成，分辨率与点云密度不匹配可能产生空格，但目前仅为推断。
+- 修改文件：仅本任务日志；平台与 ROS 业务代码、参数和地图未改。
+- 限制：尚未读取前端正在加载的现场 pickle，实际行走区域地表覆盖和路径连通性尚未验证；不能仅凭抽样图外观判定地图不满足要求。未提交、推送或发送机器人指令。
+
+## 2026-10-14 导航端接收地面目标并适配机高
+
+- 目标：普通地图目标只发地面 XYZ，用户无需在前端配置机器狗高度。
+- 外部 ROS 变更：PCT 的 nav_ndt 公共入口默认 height_reference=ground，调度器首次解析加部署配置机高；显式 body 不加，暂停恢复和重规划复用机体缓存。起点仍由 body 里程计自动获取；反馈保留原始 z，新增 height_reference 和 body_z。
+- 前端待实施：新地图点 heightReference=ground，停用导航取点的初始化高度偏移；狗当前 body 位姿为 body；旧 version 1 缺标记按 body 迁移，传输层显式发送 pose.height_reference。不能在前端再加机高。平台业务代码未改，导航接口和缓存加载文档已同步。
+- 兼容：现有 RViz 机体 Z 入口在外部 ROS 工程增加 body 标记；旧客户端需补 body 标记或选择导航 launch 的 body 默认，不可把旧机体 Z 作为新地面默认请求。
+- 验证：前端示例、JSON、launch 语法检查和 23 项 Python 回归通过；新的 C++ 高度适配用例与 Ubuntu 实机尚未验证。未提交、推送或发送机器人指令。
+
+## 2026-10-14 PCT 缓存离线显示方法
+
+- 目标：按用户选择直接导入 PCT 的 tomogram.pickle，由平台后端解析，前端显示地图；不增加 ROS 地图显示话题。
+- 交付：外部 ROS 工程的 `PCT_TOMOGRAM_FRONTEND_LOADING.md`、`export_pct_map_preview.py`，并同步导航接口文档和 README；平台业务代码未修改，仅更新本日志。
+- 方法：可信 pickle 经 NumPy 只读分块计算，导出地表、可通行机体中心及顶面三图，保留真实 XYZ、有效代价与缓存层索引；每图默认最多 100000 点，JSON 元数据加小端 float32 二进制。解析不需要 ROS、CUDA、Open3D 或 PCT 原生搜索库。
+- 验证与限制：23 项离线回归、CLI 导出和浏览器二进制解析检查通过；qidi_f15 现场缓存、前端图层和 Ubuntu 诊断日志尚未验证。原有平台修改及执行行为保留；未提交、推送或下发导航命令。
+
+## 2026-10-13 PCT 导航接入文档对齐
+
+- 目标：按当前平台真实逐点执行、共享连接和选点流程，调整外部 ROS 项目的 PCT 接入文档。
+- 修改文件：`G:/ros_proj/ros_loc_nav/src/ros_func/docs/PCT_NAV_FRONTEND_API.md`、外部 README 和本日志；平台业务代码、已有使用文档及项目地图未改。
+- 已确认：传输层仍使用旧 `/nav2_*`；任务文件为 version 1 平铺点位，线上 point_index 从 1 开始；waypoint 复用初始化默认 0.35 m 偏移，狗当前位置保留真实高度；旧单目标入口遗漏 Z；监控卡片有旧字段；下一点没有导航就绪等待阶段。
+- 文档变更：沿用 NavigationRunner、循环、SSH 到点命令、点位等待、机器级取消和连接归属；明确新状态、机体 Z、共享适配器调用、取消后清锁及等待就绪的实施位置，移除第二套通用队列示例。
+- 验证与限制：文档 JSON、示例函数及任务文件格式做离线校验；前端 PCT 适配尚未实施，Ubuntu 实机联调尚未验证。没有发布目标、控制或远程命令，没有提交或推送。
+
 ## 2026-10-08 栅格编辑响应与文件区布局
 
 - 目标：解决加载地图后侧栏操作延迟，并统一 PGM/YAML 导入区域布局。
@@ -581,3 +651,208 @@
 - 文件：`frontend/src/lib/navigationTasks.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/composables/useCustomCommands.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/src/pages/NavigationWorkspace.vue`、对应导航任务测试、`docs/NAVIGATION_TASKS.md` 和项目地图。
 - 变更：旧版任务兼容默认空命令/零等待；点位编辑支持套用已保存指令或输入完整命令及 0～3600 秒等待。独立 SSH 会话以退出码 0 确认，失败或断链停止队列；取消中断点位命令，等待阶段可暂停/继续。
 - 验证：导航任务协议与执行器测试、类型检查、生产构建通过。尚未在目标机验证 SSH 命令回执与真实导航到点协同；大段命令和持续命令需现场验证，本次未提交或推送。
+
+## 2026-10-13 导航点位编辑预览与面板定位
+
+- 目标：坐标轴拖动时让三维编号和路线跟随点位草稿，并在进入编辑时自动露出右侧编辑区及保存按钮。
+- 文件：`frontend/src/lib/navigationTasks.ts`、`frontend/src/components/NavigationTasks.vue`、`frontend/src/components/Nav3DViewer.vue`、`frontend/tests/navigation-tasks.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：已有点位的编辑草稿仅投影到场景，不提前写入任务；取消恢复原坐标。相同点位顺序下原地更新标记、箭头和虚线几何，避免每次拖动重建纹理。右侧详情面板独立滚动，短视口优先保证确认按钮可见。
+- 验证：导航任务协议与执行器测试、前端类型检查和生产构建通过。尚未在不同分辨率的实际浏览器中做视觉/拖动验收；本次未提交或推送。
+
+## 2026-10-13 PCT 三维全局规划接入
+
+- 目标：在导航任务栏增加规划模式切换，并按目标链路接口接入 PCT 请求、状态、轨迹和目标高度。
+- 文件：`frontend/src/lib/pctNavigationStatus.ts`、`rosNavigationTransport.ts`、`navigationRunner.ts`、`composables/useTaskNavigation.ts`、`components/NavigationTasks.vue`、`Nav3DViewer.vue`、`NavTopicPanelList.vue`、`pages/NavigationWorkspace.vue`、桌面/手机话题目录及对应测试；同步 `docs/NAVIGATION_TASKS.md` 与项目地图。
+- 变更：Nav2/SCAN 默认行为保留；PCT 使用 `/nav_goal_request`、`/nav_goal_control`、`/nav_status`，严格关联目标和终态，点间等待调度器就绪；读取 PCT 机高或显式手填，三维地图取点采用地面 Z+机高，旧任务高度需确认；PCT 导航主视图临时显示 `/pct_path`。未修改外部 ROS 项目。
+- 验证：前端类型检查、PCT 状态测试、原 ROS 传输/执行器/任务测试和生产构建通过；`git diff --check` 通过。浏览器端到端测试因本机缺少 Playwright 未运行。
+- 风险与未验证：PCT 接口仅按只读文档实现，未在目标机核验实际话题、参数服务、QoS、地图射线与真实导航；浏览器实际视觉交互尚未验收。本次未提交或推送。
+
+## 2026-10-13 导航全局规划浮窗布局
+
+- 目标：避免全局规划配置占据任务列表，按示意图放在任务侧栏旁，可单独缩起并随任务侧栏整体隐藏。
+- 文件：`frontend/src/components/NavigationTasks.vue`、`docs/NAVIGATION_TASKS.md`、`.agents/PROJECT_OVERVIEW.md`、`design-qa.md` 和本记录。
+- 变更：将规划模式及高度配置从任务列表内部移至侧栏右侧独立浮窗，依据侧栏实际边界定位；窄屏空间不足时以可关闭的配置面板临时替代列表；调整 500～650px 侧栏宽度，避免标题被挤压。
+- 验证：前端类型检查、生产构建、浏览器 530px 与 380px 视觉及收起交互通过；未连接实机 ROS，规划切换和导航下发的实机行为尚未验证。本次未提交或推送。
+
+## 2026-10-13 全局规划浮窗缩放动画
+
+- 目标：保持参考图的单行收起尺寸，为展开和收起补齐连续视觉过渡。
+- 文件：`frontend/src/components/NavigationTasks.vue`、`design-qa.md` 和本记录。
+- 变更：规划内容改为常驻的可折叠网格容器，展开/收起过渡高度、透明度和轻微缩放；窄屏浮窗进出增加过渡；隐藏内容禁用焦点并尊重系统减少动态效果设置。不修改规划协议。
+- 验证：浏览器实测桌面收起 230 × 44 px、PCT 展开 230 × 268 px，并核对 380px 窄屏关闭后列表恢复；前端类型检查、生产构建通过。真实 ROS 未联调，本次未提交或推送。
+
+## 2026-10-14 地图打点提示与任务点列表定位
+
+- 目标：让 PCT 地图选点失败原因可见且可关闭，并恢复三维点位选中时列表定位。
+- 文件：`frontend/src/components/Nav3DViewer.vue`、`NavigationTasks.vue`、`frontend/src/styles.css`、`docs/NAVIGATION_TASKS.md`、项目地图和本记录。
+- 变更：主视图内新增可关闭的选点原因悬浮提示，模式、坐标系和高度配置变化时清除；三维点位选中后，点位列表内部平滑定位到对应行，同时保持右侧详情面板露出编辑和保存区。
+- 验证：前端类型检查、生产构建及导航任务测试通过；浏览器验证提示显示/关闭和独立滚动。临时本地测试任务已按用户确认删除；真实 ROS 地图射线及不同屏幕尺寸尚未验证，本次未提交或推送。
+
+## 2026-10-14 PCT 层析缓存预览与导航设置整合
+
+- 目标：按新接入文档加载 PCT pickle 离线层析预览，记忆规划模式，保存整页配置和 SSH 凭据，去掉前端 PCT 高度门禁，并为新任务记录规划模式。
+- 文件：`backend/app/services/pct_map_preview.py`、`backend/app/api/routes.py`、`frontend/src/api/client.ts`、`components/Nav3DViewer.vue`、`NavigationTasks.vue`、`pages/NavigationWorkspace.vue`、`composables/useNavigationController.ts`、`useTaskNavigation.ts`、`useCustomCommands.ts`、`lib/localSecrets.ts`、`lib/navigationTasks.ts`、对应测试、导航文档和项目地图。
+- 变更：后端从可信本机路径受限读取 pickle，限量输出三层二进制预览并保留全量格供射线打点；缺缓存仍允许落点和手动编辑 Z，清除地图时旧异步结果不会重新挂载。新任务标记 Nav2/PCT，模式本机缓存；设置顶部统一保存页面参数，SSH 密码和访问令牌仅在主动保存时加密留于本浏览器，不进入后端 ROS 配置。
+- 风险与未验证：pickle 即使限制构造器也只应读取可信来源，浏览器同源恶意脚本仍可访问已保存凭据；大缓存首次载入占用全量 RAM。合成缓存单测、前端类型检查、构建及导航任务协议测试通过；现场真实 pickle、HTTPS 凭据恢复、不同分辨率视觉、ROS 联调尚未验证。本次未提交或推送。
+
+## 2026-10-14 PCT 缓存加载 405 排查
+
+- 目标：定位页面显示 `Method Not Allowed` 的来源，不改外部 ROS 项目。
+- 文件：`frontend/src/api/client.ts`、本日志。
+- 已确认：当前本机后端 `POST /api/tools/ros_nav_test/pct-map` 接受请求；以 `C:/Users/Admin/Downloads/tomogram.pickle` 经本机和两个局域网入口实测返回 200，三个图层读取及射线查询也返回 200。截图当时的 405 未能在当前进程复现，旧后端或不同代理目标属于推断。
+- 变更：若再遇到 405，页面明确显示请求方法、地址与需核对的后端版本，不再只显示 `Method Not Allowed`。浏览器当前页面重试及现场 ROS 联调尚未验证。
+
+## 2026-10-14 PCT 预览显示模式与坐标裁剪
+
+- 目标：让层析抽样图与离线 PCD 一样可切换点云、占据网格和渲染，并让坐标裁剪工具选择操作对象。
+- 文件：`frontend/src/lib/scene/pctPreviewLayer.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/styles.css`、`frontend/tests/pct-preview-layer.test.mjs`、`docs/PCT_MAP_PREVIEW.md`、项目地图和本日志。
+- 变更：PCT 三个抽样图层增加独立 voxel 预览（总预算 10 万）和受光照渲染；导航页可展开坐标裁剪，工具内选择 PCD/PCT，两个对象分别保留边界并只更新选中对象的显示几何。PCT 主视图裁剪不改后端全量 pickle、射线查格或导航目标；导航详情面板旁预留工具位置，窄视口时工具作为主动打开的覆盖层。
+- 验证与限制：类型检查、生产构建和 PCT 图层模式/裁剪合成测试通过；本地浏览器自动化连接超时，不同分辨率视觉验收尚未完成。PCT voxel 基于限量抽样，并非全量占据格；本次不改外部 ROS 项目、不下发导航命令、不提交推送。
+
+## 2026-10-14 导航裁剪工具自适应停靠
+
+- 目标：解决导航模式裁剪窗按固定右偏移悬在主视图中间的问题。
+- 文件：`frontend/src/composables/useClipDockPlacement.ts`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/styles.css`、`frontend/tests/clip-dock-placement.test.mjs`、项目地图和本日志。
+- 变更：测量任务详情、左侧任务列表和裁剪工具的实际边界；无详情时贴右侧，有详情且空间足够时停在其左侧，不够时回右边作为主动覆盖层。详情出现/关闭、容器尺寸改变时重新计算，不再靠固定分辨率断点。
+- 验证与限制：类型检查、停靠算法回归和生产构建通过；真实浏览器不同分辨率视觉仍需验收。不改导航或地图数据。
+
+## 2026-10-14 PCT 裁剪后任务打点按可见图层选层
+
+- 目标：防止隐藏或裁剪掉的 PCT 楼层继续抢占任务点高度。
+- 文件：`frontend/src/lib/scene/pctPreviewLayer.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/api/client.ts`、`backend/app/services/pct_map_preview.py`、`backend/app/api/routes.py`、对应前后端测试、`docs/PCT_MAP_PREVIEW.md`、项目地图和本日志。
+- 变更：按当前点云/占据/渲染模式拾取可见样本并携带层索引，再查询后端该层原始格点的精确机体高度；已加载地图但未命中可见点时阻止创建点位并提示，未加载地图仍保留手动 Z 路径。原始 pickle 和导航端地图不变。
+- 验证与限制：PCT 前后端单测、前端类型检查与生产构建通过；现场多楼层大地图点击性能与 ROS 联调尚未验证。本次不改外部 ROS 项目、不提交推送。
+## 2026-10-14 PCT 生成器内置到当前后端
+
+- 目标：移除 PCT 源码路径、导航工程生成入口及 CUDA Python 的前端配置，生成过程不再调用 `ros_loc_nav`。
+- 文件：`backend/app/services/pct_cuda/{tomogram.py,kernels.py,LICENSE,README.md,__init__.py}`、`backend/app/services/pct_tomogram_worker.py`、`backend/app/services/pct_tomogram_jobs.py`、`backend/app/catalog.py`、`frontend/src/pages/MappingPage.vue`、`tests/test_pct_tomogram_jobs.py`、`docs/PCT_GENERATION.md`、项目地图和本日志。
+- 变更：复制原版 CUDA 核心并保留 GPLv2 许可；当前后端自己的独立进程读取 PCD、生成五通道 pickle、核对输入快照和原子写入；PCD 切片页面只保留输入输出、算法参数与覆盖操作。原版内核仅做包内导入适配。
+- 验证与限制：任务/预览共 8 个测试、前端类型检查和生产构建通过，真实 CUDA 出图尚未验证。当前开发后端没有 Open3D/CuPy，独立 Windows 发行包未内置 CUDA 工作进程；发布前需核对 GPLv2 与根目录 MIT 的分发义务。
+
+## 2026-10-15 实时 PGM 建图端迁移交接文档
+
+- 目标：为后续定位导航/建图 Agent 整理现有前端 2D 射线栅格实现、无预设边界的建图端方案、可选录包及未来回环重建接口。
+- 文件：`docs/REALTIME_PGM_MAPPING_HANDOFF.md`、本记录。
+- 已确认：用户确认当前建图 world 与导航 map 数值对齐；只读核对外部 `ros_loc_nav` 的独立 Super-LIO 建图入口、配置和主处理链，未见回环检测或位姿图优化。现有 `record_raw_frames` 是采样保存配对点云/原点，不是完整 rosbag。
+- 风险与验证：仅文档变更；未修改外部 ROS 项目或 Super-LIO，未运行 Ubuntu ROS 构建、实机建图、录包重放或大地图测试。建议的栅格话题、录包开关、稀疏分块与版本切换尚未实现。
+
+## 2026-10-15 PCD 网格切片算法交接文档
+
+- 目标：为后续建图端接入整理现有 PCD 切片的准确算法、格式、参数生效范围与验收边界，不混入同页其他功能。
+- 文件：`docs/PCD_TILE_HANDOFF.md`、本记录。
+- 已确认：C++ 按全局 XY 网格 `floor(coord/tile_size)` 单归属切片，Z 原样保留；metadata 为切片文件名到 XY 起点映射。`overlap` 和 `zip_output` 虽暴露给页面/CLI，但切片核心未使用；输入其他字段会丢弃，输出 intensity 固定 0；当前 `std::map` 保留所有点后再写盘。
+- 风险与验证：仅只读源码分析和文档修改，未更改算法、未修改外部建图工程，未构建或执行大点云；历史烟测只验证文件产生，不验证重叠、压缩与完整格式语义。
+
+## 2026-10-15 建图端实时栅格与停图切片接口实施
+
+- 目标：按两份交接文档在外部 ros_loc_nav 完成建图端数据链，供后续前端/网关接入；本仓库前端业务代码未修改。
+- 外部实现：`G:/ros_proj/ros_loc_nav/src/ros_func/docs/SUPERLIO_REALTIME_MAPPING.md` 为实际接口说明；默认 `maps/<session_id>`，C++ 稀疏射线栅格发布 `/superlio/mapping/occupancy_grid`（map，Reliable/Transient Local，1 Hz），点云和里程仍为 world，记录用户确认的数值对齐。
+- 启动/停止：`start_superlio_mapping_container.sh` 每次可传 session_name/grid_enable/record_bag/generate_tiles/tile_size/tile_format/switch_current_map；实时栅格与停图切片默认开，录包和地图切换默认关。完整 PCD 保存及组件退出后独立用 PCL 切片，之后才允许激活。
+- 控制：`/superlio/mapping/save_grid`、`reset_grid` 为 Trigger；`bash manage_mapping_map.sh status|activate --session ...` 返回 JSON，activate 支持 --check-only，仅替换 maps/map 软链接且拒绝覆盖真实目录。status 的 accessed_session_dir/current_link/is_current_map 按实际挂载判断。
+- 前端注意：按 OccupancyGrid 完整尺寸/原点替换实时图，处理零尺寸重置；与离线编辑副本分开。根 map.yaml 引用版本化 raster/<version>/map.pgm，不能假设根 map.pgm 存在。ROS 节点停止后以 session.json 的 complete/deployment_ready 与实际链接状态为准；尚未实现本仓库订阅迁移或 HTTP/SSH 网关编排。
+- 验证：纯 C++ 几何回归、12 组前端算法合成扫描共 555099 格对照、17 项会话回归、4 项模拟 Docker 启动接口和 Bash/Python/YAML/XML 静态检查通过。Ubuntu ROS/PCL 编译、实机 DDS、Docker 保存、完整录包重放、大图内存和 NDT/PCT 消费均尚未验证；未提交推送。
+
+## 2026-10-15 前端接入建图端实时栅格可视化
+
+- 目标：依据 `ros_func/docs/SUPERLIO_REALTIME_MAPPING.md` 将前端独立 Super-LIO 预设接入权威 `OccupancyGrid` 与状态 JSON，保留原有三维点云、轨迹、位姿及其他算法的浏览器射线选项。
+- 文件：`frontend/src/lib/mapping/model.ts`、`occupancyPreview.ts`、`occupancyPreview.worker.ts`、`frontend/src/composables/useMapping.ts`、`frontend/src/lib/scene/mappingLayer.ts`、`frontend/src/components/MappingWorkspace.vue`、`frontend/tests/mapping-occupancy-preview.test.mjs`、`frontend/tests/mapping.test.mjs`、`docs/MAPPING_WORKSPACE.md`、项目地图和本记录。
+- 变更：按快照宽高、分辨率和原点替换显示，支持零尺寸清屏、会话状态/重置提示与会话切换防混图；大图后台解码并以有限预算仅做显示抽样。权威 PGM/YAML 由建图端保存，浏览器不导出抽样图；离线栅格编辑和普通建图算法本地射线链保留。
+- 验证与限制：前端类型检查、生产构建、现有建图测试及新增栅格解码/抽样测试通过。Windows 未连接真实 Ubuntu ROS 节点，rosbridge 大图吞吐、状态/快照时序、QoS 晚加入行为和视觉性能尚未验证；没有修改 `ros_loc_nav`，也未执行 ROS 控制或推送。
+
+## 2026-10-15 PCT 层析点云外观配置
+
+- 目标：允许导航页对已加载 pickle 的抽样点云设置点大小及分类颜色，并明确绿色和红色的来源与含义。
+- 文件：`frontend/src/lib/scene/pctPreviewLayer.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/tests/pct-preview-layer.test.mjs`、`docs/PCT_MAP_PREVIEW.md`、本记录。
+- 变更：新增折叠外观配置，地表、阻塞、可通行机体位置、顶面分别可改色；点大小即时作用于点云材质，颜色同步点云与抽样 voxel，偏好保存在浏览器本地。红色分类仍由原始 cost 与阈值决定，不影响后端全量缓存或导航算法。
+- 验证与限制：前端类型检查、生产构建及图层测试通过；未在实机 pickle 或现场浏览器中验证视觉效果。未修改外部 `ros_loc_nav`，未推送。
+
+## 2026-10-16 PCT pickle 数值标量兼容
+
+- 目标：修复加载真实层析缓存时报 `numpy.core.multiarray.scalar` 不在受限反序列化白名单的问题。
+- 文件：`backend/app/services/pct_map_preview.py`、`tests/test_pct_map_preview.py`、`docs/PCT_MAP_PREVIEW.md`、本记录。
+- 变更：将 NumPy 1/2 的 scalar 构造入口映射到仅接受浮点／整数 dtype 与匹配长度原始字节的恢复函数；继续拒绝 object dtype 和任意其他全局对象。地图形状、frame、参数校验保持原样。
+- 验证与限制：`python -m unittest discover -s tests -p test_pct_map_preview.py -v` 通过 5 项。用户现场 pickle 未提供，尚未验证实际文件是否包含其他未支持的构造形式；不应因此放宽到任意 pickle。
+
+## 2026-10-19 PCT 目标高度参考修正
+
+- 目标：消除 PCT 地图点先加机高、导航端按地面目标再加机高的重复转换，并说明实际逐点下发消息。
+- 文件：`frontend/src/lib/navigationTasks.ts`、`frontend/src/lib/navigationRunner.ts`、`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/components/NavigationTasks.vue`、`frontend/tests/navigation-tasks.test.mjs`、`frontend/tests/navigation-runner.test.mjs`、`frontend/tests/ros-navigation-transport.test.mjs`、`docs/NAVIGATION_TASKS.md`、`docs/PCT_MAP_PREVIEW.md`、项目地图和本记录。
+- 变更：PCT 查格点保存 ground Z 与参考，body TF 取点保存 body Z；旧无标记点维持原数值并补 body；前端请求显式携带 `pose.height_reference`，不加减 Z，Nav2 请求不变。无 pickle 回退点及插值点标为待核对；点位编辑可选参考并逐点确认，未确认时拒绝发送，运行中修改当前点也不先取消旧目标。
+- 验证与限制：前端类型检查、生产构建、导航任务／执行器／ROS 协议测试通过。未向真实 ROS 发布合成目标，现场 PCT 新协议部署、机高配置、起点代价及规划成功仍需实机确认；未修改外部 `ros_loc_nav`，未推送。
+
+
+## 2026-10-19 建图可视化地表修补
+
+- 目标：将人工实测地表延展与四角补全加入 ros_platform 建图，不加入 tiles、PCT、PGM 后续联动，不修改 ros_loc_nav。
+- 文件：新增 `SurfaceRepairPanel.vue`、`services/surface_repair.py`、`mapping_edit_cli/surface_repair.hpp`、`docs/SURFACE_REPAIR.md`、Python 和浏览器修补回归；修改 `MappingWorkspace.vue`、`NavigationWorkspace.vue`、`useMapping.ts`、mapping 的 model/cloud/offlineClient、scene/mappingLayer、mapping_offline.py、mapping_edit_cli/main.cpp、建图文档及项目地图。
+- 变更：完整点云 CPU 拟合和四角插值、参考选区＋高度范围、显式凸边界和排除区、XYZ 顶点编辑、线框／补点独立着色、JSON 方案保存加载、预览确认及撤销。保留有效 XYZ 并追加补点；延续现有 XYZ-only 导出，不覆盖输入文件。前后端二进制预览协议新增补点样本尾段，需同步更新。
+- 验证：MSVC Release mapping_edit_cli 编译、前端类型检查及生产构建通过；11 项 Python 离线测试通过，既有 mapping／mapping-source／mapping-sample 前端回归通过；Edge 浏览器验证拟合新增 2160 点、应用与撤销、鼠标四角圈选、编辑顶点 Z、取消预览且无页面异常。真实大地图、Ubuntu 与实机效果尚未验证。未提交或推送。
+
+## 2026-10-19 PCT pickle 预览抽样预算配置
+
+- 目标：公开 pickle 预览点云与占据网格的抽样预算，沿用离线地图参数区视觉样式。
+- 文件：`backend/app/services/pct_map_preview.py`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/lib/scene/pctPreviewLayer.ts`、相关前后端测试、`docs/PCT_MAP_PREVIEW.md`、项目地图和本记录。
+- 变更：每类图层最大点数默认 10 万、界面可设 1000～30 万，后端上限 30 万；占据 voxel 默认 10 万、界面可设 1000～20 万。设置保存在当前浏览器并于重新加载 pickle 时生效。全量格、查格和导航输入不变。
+- 验证与限制：前端类型检查、生产构建、PCT 图层测试及 Python 6 项缓存测试通过。高预算的大型真实 pickle、浏览器内存和现场渲染性能尚未验证；未修改外部导航工程，未提交或推送。
+
+## 2026-10-19 PCT 预览四类多选显示
+
+- 目标：将普通地表和高代价地表分开显示，连同可通行位置、顶面提供四个独立开关。
+- 文件：`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/lib/scene/pctPreviewLayer.ts`、`frontend/tests/pct-preview-layer.test.mjs`、`docs/PCT_MAP_PREVIEW.md`、项目地图和本记录。
+- 变更：前端按缓存代价阈值区分同一 ground 样本的普通／高代价类别；开关同步控制点云几何、占据 voxel、渲染与打点候选，不改变后端 pickle、精确查格和导航代价。
+- 验证与限制：前端类型检查、生产构建与 PCT 图层测试通过；未在现场大地图浏览器中验收。
+
+## 2026-10-19 导航地图预览加载进度与取消
+
+- 目标：解释并提高 PCT 预览 30 万点限制，PCT pickle 和导航离线 PCD 均提供可观察进度与取消小窗。
+- 文件：新增 `backend/app/services/nav_preview_jobs.py`、`frontend/src/lib/navPreviewLoader.ts`、`tests/test_nav_preview_jobs.py`；修改 `backend/app/api/routes.py`、`backend/app/services/pct_map_preview.py`、`backend/app/services/nav_offline_map.py`、`cpp/src/nav_pcd_preview_cli/main.cpp`、`frontend/src/api/client.ts`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/pages/NavigationWorkspace.vue`、`tests/test_platform.py`、PCT 缓存测试、PCT 文档和项目地图。
+- 变更：PCT 每类抽样上限从 30 万提升至 100 万，保留浏览器内存保护；后台任务分段报告 pickle 校验/抽样及 C++ PCD 实际扫描点数，前端可取消。PCT 在三个二进制图层传输完成后才激活查格会话；离线 PCD 在传输后才激活射线缓存。取消／失败不替换现有主视图和旧射线缓存。旧同步接口保留；原生 Android 文件接口仅阶段提示、取消后不挂载结果。
+- 验证与限制：前端类型检查和构建、MSVC nav_pcd_preview_cli 编译、PCT 与后台任务测试以及 HTTP 路由回归通过；高预算现场 pickle、局域网慢速传输与 Android 原生解析取消尚未实测。pickle 反序列化本身无法实时中断，取消在读取完成后的检查点生效；未修改外部导航工程，未提交或推送。
+
+## 2026-10-20 建图点云处理坐标裁剪隐藏
+
+- 目标：建图点云处理复用定位／导航六向坐标裁剪；隐藏点不进入处理算法，但应用后仍保留原始 XYZ。
+- 文件：`Nav3DViewer.vue`、`MappingWorkspace.vue`、`NavigationWorkspace.vue`、`useMapping.ts`、mapping model/cloud/worker/scene、`mapping_offline.py`、建图与项目地图文档、`mapping.test.mjs`、新增 `test_mapping_clip.py`。
+- 变更：建图编辑分类显示裁剪工具，按可见范围预览；浏览器 Worker 和后端完整点云均先隔离可见点，只对其滤波／修补，再合并未修改的隐藏点。重置裁剪可重新显示隐藏区，确认应用与撤销遵循现有阶段历史；二维栅格与轨迹不受影响。
+- 验证与限制：前端类型检查、生产构建、建图单测通过；后端用现有 C++ CLI 的真实三阶段处理测试通过 2 项，地表修补既有 6 项回归通过。大点云窄范围抽样可能显示稀疏，真实设备与超大 PCD 性能尚未验证；后端处理需要额外临时磁盘空间。未修改外部 `ros_loc_nav`，未推送。
+
+## 2026-10-20 地表修补改为可见点云三维拾取
+
+- 目标：避免屏幕多边形加手填高度误选楼层，让参考面和边界来自当前可见点云的真实点位。
+- 文件：`SurfaceRepairPanel.vue`、`MappingWorkspace.vue`、`Nav3DViewer.vue`、`NavigationWorkspace.vue`、mapping model/scene、`backend/app/services/surface_repair.py`、`cpp/src/mapping_edit_cli/{main.cpp,surface_repair.hpp}`、修补测试与隔离页、`docs/SURFACE_REPAIR.md`、项目地图和本记录。
+- 变更：修补选区进入点云拾取模式，点击显示点记录 XYZ，未命中给出提示；后端按每个参考点的三维邻域筛全量点，再拟合平面。移除新界面的投影高度和参考 Z 上下限，保留四角模式顶点 Z 编辑以及旧 API 的屏幕选区兼容。
+- 验证与限制：C++ Release 构建、前端类型检查和生产构建、建图单测、7 项后端修补测试通过；浏览器隔离回归因当前环境缺少 Playwright 包尚未执行，真实大点云与多层现场拾取尚未验证。没有修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 地表参考点直选与离线预览渐增
+
+- 目标：让参考面直接由离线 PCD 显示的真实 XYZ 点拾取，支持单点局部拟合；离线显示预算参照导航地图提高并允许暂停逐批显示。
+- 文件：`SurfaceRepairPanel.vue`、`MappingWorkspace.vue`、`Nav3DViewer.vue`、`NavigationWorkspace.vue`、`useMapping.ts`、`mapping_offline.py`、`surface_repair.py`、`mapping_edit_cli/{main.cpp,surface_repair.hpp}`、前后端修补测试、`docs/{SURFACE_REPAIR,MAPPING_WORKSPACE}.md`、项目地图和本记录。
+- 变更：参考点模式不绘制多边形，可选 1～16 个原 PCD 样本点，点标记吸附到命中的真实 XYZ；C++ 从完整 PCD 的三维邻域拟合。离线显示预算上限 30 万提高至 100 万，后端一次抽样后主视图逐批显示，暂停保留当前点数，继续后增加；原始点、算法输入和导出不受显示预算影响。
+- 验证与限制：C++ Release 构建、前端类型检查与生产构建、建图单测、修补 8 项及裁剪/预算 4 项 Python 测试通过；现场浏览器交互待验。暂停只冻结可见点数，后端已开始的 PCD 扫描仍会完成；超大文件和多层场景性能尚未实测。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 离线 PCD 改为视野完整点加载
+
+- 目标：按当前相机视野加载区域内全部原始点，不动态降采样；接近或超过点数保护阈值时明确告警。
+- 文件：`cpp/src/mapping_edit_cli/main.cpp`、`backend/app/services/mapping_offline.py`、`backend/app/api/routes.py`、`frontend/src/lib/mapping/offlineClient.ts`、`frontend/src/composables/useMapping.ts`、`frontend/src/components/{Nav3DViewer,MappingWorkspace}.vue`、`frontend/src/pages/NavigationWorkspace.vue`、`tests/test_mapping_clip.py`、`docs/{MAPPING_WORKSPACE,SURFACE_REPAIR}.md`、项目地图与本记录。
+- 变更：离线导入、视角刷新与编辑预览可传真实视图投影矩阵；C++ 逐点判断视锥并计数，在 1,000～500 万点的自设阈值内返回全部点，超过阈值返回空视图与实际可见点数，不用截断云冒充完整地图。前端删除渐增显示，暂停／继续改为冻结／恢复视野刷新，80% 阈值预警。旧采样接口路径保留供未传矩阵的兼容调用与实时轻量预览。
+- 验证与限制：C++ Release 构建、前端类型检查与生产构建、建图前端回归、后端裁剪与修补合计 14 项测试通过；真实 1 GB PCD 的扫描时延、实际浏览器内存/GPU 极限与现场多层点选尚未验证。点数阈值是用户可调保护值，不是可靠的硬件检测。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 地表修补顶点场景拖动
+
+- 目标：已完成的补全边界及排除区可在三维主视图直接调整顶点，并说明参考地表点与补全边界的不同职责。
+- 文件：`frontend/src/lib/scene/mappingLayer.ts`、`frontend/src/components/{Nav3DViewer,SurfaceRepairPanel,MappingWorkspace}.vue`、`frontend/src/pages/NavigationWorkspace.vue`、`docs/SURFACE_REPAIR.md`、项目地图与本记录。
+- 变更：场景增加独立可拾取的青色边界／红色排除区顶点；指针拖动在当前顶点 Z 平面更新 XY，线框及面板坐标实时同步，草稿改变不会重新上传完整点云。修补说明明确“参考点决定拟合地表，边界决定补全范围”；四角模式仍可在面板中精确调整 Z。拖动不会直接修改 PCD，须预览后确认应用。
+- 验证与限制：前端类型检查与生产构建通过；实际浏览器拖动、触屏及大点云渲染流畅度尚未验证。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 地表修补顶点改为选中后坐标轴平移
+
+- 目标：取消按住顶点直接拖动，改为单击顶点后显示可拖动的平移坐标轴。
+- 文件：`frontend/src/lib/scene/combinedPoseControls.ts`、`frontend/src/lib/mapping/model.ts`、`frontend/src/components/{Nav3DViewer,SurfaceRepairPanel}.vue`、`docs/SURFACE_REPAIR.md`、项目地图与本记录。
+- 变更：复用已有平移控件的指针仲裁；点击青色边界或红色排除区顶点选中，拟合与排除区显示 X/Y 平移轴，四角边界同时显示 Z 轴，隐藏中心／平面自由移动手柄。坐标轴移动实时更新修补草稿与数值表单，空白点击或离开编辑状态清除选中，旋转环不参与修补顶点。原始 PCD 仍只在预览确认后改变。
+- 验证与限制：前端类型检查和生产构建通过；真实浏览器鼠标/触屏手柄操作尚未验证。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 当前工作版提交与推送
+
+- 目标：将本轮建图、PCT 层析、导航交互及地表修补的功能代码、文档和测试整理为一个可追溯版本。
+- 文件：本轮变更的 `backend/`、`cpp/`、`frontend/`、`docs/` 及 `.agents/` 文件；仅供视觉验收的 `design-qa.md` 留在本地。
+- 验证与限制：前端类型检查、生产构建、建图与导航执行回归、29 项后端定向测试通过。真实 ROS 设备、超大点云及浏览器坐标轴手柄交互尚未验证。PCT CUDA 原算法保留 GPLv2 许可，整体分发前须核对许可义务。

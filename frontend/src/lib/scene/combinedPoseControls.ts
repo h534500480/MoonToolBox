@@ -9,6 +9,8 @@ export class CombinedPoseControls {
   private rotate: TransformControls;
   private helper = new Group();
   private active: TransformControls | null = null;
+  private translationOnly = false;
+  private freeTranslateHandles: { node: Object3D; layers: number }[] = [];
   private pointerId: number | null = null;
   private oldCursor: string;
   private oldTouchAction: string;
@@ -33,6 +35,10 @@ export class CombinedPoseControls {
     }
     this.translate.setMode("translate");
     this.translate.setSize(0.85);
+    this.translate.getHelper().traverse(node => {
+      if (["XYZ", "XY", "YZ", "XZ"].includes(node.name))
+        this.freeTranslateHandles.push({ node, layers: node.layers.mask });
+    });
     this.rotate.setMode("rotate");
     this.rotate.setSize(1.65);
     // 自由旋转的中心球会遮住平移手柄；组合控件只保留有明确轴向的旋转环。
@@ -82,19 +88,50 @@ export class CombinedPoseControls {
   /** 两组控件绑定同一个候选对象，不复制点云或发布任何消息。 */
   attach(object: Object3D, worldSpace = false) {
     this.finishDrag();
+    this.translationOnly = false;
+    this.setAxisOnly(false);
     this.translate.setSpace(worldSpace ? "world" : "local");
     this.rotate.setSpace(worldSpace ? "world" : "local");
+    this.translate.showX = true;
+    this.translate.showY = true;
+    this.translate.showZ = true;
     this.rotate.showX = true;
     this.rotate.showY = true;
     this.translate.attach(object);
     this.rotate.attach(object);
+    this.translate.getHelper().visible = true;
+    this.rotate.getHelper().visible = true;
     this.helper.visible = true;
     this.updateScale();
+  }
+  /** 修补顶点只使用世界坐标平移轴，避免旋转环改变选区几何。 */
+  attachTranslationOnly(object: Object3D, showZ: boolean) {
+    this.finishDrag();
+    this.translationOnly = true;
+    this.setAxisOnly(true);
+    this.rotate.detach();
+    this.rotate.getHelper().visible = false;
+    this.translate.setSpace("world");
+    this.translate.showX = true;
+    this.translate.showY = true;
+    this.translate.showZ = showZ;
+    this.translate.attach(object);
+    this.translate.getHelper().visible = true;
+    this.helper.visible = true;
+    this.updateScale();
+  }
+  setTranslationZVisible(visible: boolean) {
+    if (this.translationOnly) this.translate.showZ = visible;
+  }
+  private setAxisOnly(enabled: boolean) {
+    for (const { node, layers } of this.freeTranslateHandles)
+      node.layers.mask = enabled ? 0 : layers;
   }
   detach() {
     this.finishDrag();
     this.translate.detach();
     this.rotate.detach();
+    this.translationOnly = false;
     this.clearHover();
     this.helper.visible = false;
   }
@@ -122,7 +159,8 @@ export class CombinedPoseControls {
     this.helper.updateMatrixWorld(true);
     const pointer = this.pointer(event);
     this.translate.pointerHover(pointer);
-    this.rotate.pointerHover(pointer);
+    if (this.translationOnly) this.rotate.axis = null;
+    else this.rotate.pointerHover(pointer);
     // 箭头优先，旋转环放大到外侧；重叠处始终只高亮并选中一个操作。
     const picked = this.translate.axis
       ? this.translate

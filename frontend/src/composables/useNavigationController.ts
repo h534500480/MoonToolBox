@@ -1,5 +1,6 @@
 // 功能说明：编排 ROS 接入、地图、定位控制、诊断和录制，供平台页面调用。
 import type { TaskScene } from "../lib/navigationTasks";
+import type { PctVisualSettings } from "../lib/scene/pctPreviewLayer";
 import { readRosConnectionIntent, saveRosConnectionIntent } from "../lib/ros/connectionIntent";
 import {
   computed,
@@ -17,7 +18,7 @@ import {
   fetchLocalTextFile,
   fetchNavRecordingFiles,
   fetchRosDataSourceConfig,
-  fetchRosNavOfflineMapPreview,
+  fetchNavPcdPreviewResult,
   fetchRosRuntimeParams,
   fetchRosTopics,
   fetchPcdTilePreview,
@@ -26,7 +27,8 @@ import {
   saveNavRecording,
   saveRosDataSourceConfig,
 } from "../api/client";
-import type { NavOfflineMapPreviewResponse } from "../api/client";
+import { runNavPreviewJob } from "../lib/navPreviewLoader";
+import type { NavOfflineMapPreviewResponse, PctMapPreview } from "../api/client";
 import type {
   BrowseDialogPayload,
   NavRecordingFileItem,
@@ -88,6 +90,11 @@ interface Nav3DViewerComponentExpose extends TaskScene {
     message: string;
   };
   clearOfflineMapPointCloud: () => void;
+  attachPctMapPreview: (preview: PctMapPreview, voxelBudget?: number) => void;
+  clearPctMapPreview: () => void;
+  setPctMapLayers: (visible: { ground: boolean; blocked: boolean; traversable: boolean; ceiling: boolean }) => void;
+  setPctMapVisualSettings: (settings: PctVisualSettings) => void;
+  setClipTarget: (target: "offline" | "pct") => void;
   setOfflineMapDisplayMode: (mode: OfflineMapDisplayMode) => {
     ok: boolean;
     message: string;
@@ -530,6 +537,12 @@ export function useNavigationController(
       type: "std_msgs/msg/String",
       note: "字符串 JSON，总状态看板核心话题。",
     },
+    { key: "/nav_status", label: "PCT 导航状态", type: "std_msgs/msg/String",
+      note: "PCT 调度器汇总状态；目标反馈以此为准。" },
+    { key: "/nav_goal_context", label: "PCT 目标上下文", type: "std_msgs/msg/String",
+      note: "可选诊断话题，不参与任务推进。" },
+    { key: "/pct_path", label: "PCT 三维全局路线", type: "nav_msgs/msg/Path",
+      note: "map 坐标系下的全局规划路线。" },
     {
       key: "/nav2_goal_context",
       label: "导航任务上下文",
@@ -1717,6 +1730,7 @@ export function useNavigationController(
           "#a79d86",
         ),
         nav_layout_json: JSON.stringify(savedLayout),
+        page_values_json: JSON.stringify(formValues),
       },
     };
   }
@@ -1745,6 +1759,12 @@ export function useNavigationController(
     );
   }
   function applyRosDataSourceConfig(config: RosDataSourceConfig) {
+    try {
+      const values = JSON.parse(config.options.page_values_json || "{}");
+      if (values && typeof values === "object" && !Array.isArray(values))
+        for (const [key, value] of Object.entries(values))
+          if (typeof value === "string") formValues[key] = value;
+    } catch (error) { console.warn("无法恢复页面设置", error); }
     formValues.ros_provider =
       config.provider || formValues.ros_provider || "rosbridge";
     formValues.ros_bridge_url =
@@ -2720,7 +2740,8 @@ export function useNavigationController(
       initialPosePointCloudLoading.value = false;
     }
   }
-  async function loadOfflineMapPointCloud() {
+  async function loadOfflineMapPointCloud(onProgress?: (stage: string, percent: number | null) => void,
+    signal = new AbortController().signal) {
     const pcdPath = formValues.offline_map_pcd?.trim();
     if (!pcdPath) {
       offlineMapMessage.value = "请先选择离线地图 PCD。";
@@ -2729,8 +2750,10 @@ export function useNavigationController(
     offlineMapLoading.value = true;
     offlineMapMessage.value = "正在加载离线地图点云...";
     try {
-      const result = canUseNativeRosFilePicker()
-        ? await buildNativeOfflineMapPreview({
+      let result: NavOfflineMapPreviewResponse;
+      if (canUseNativeRosFilePicker()) {
+        onProgress?.("本机解析 PCD（当前接口不报告精确百分比）", null);
+        result = await buildNativeOfflineMapPreview({
             pcdPath,
             yamlPath: formValues.offline_map_yaml?.trim() || "",
             pgmPath: formValues.offline_map_pgm?.trim() || "",
@@ -2738,16 +2761,24 @@ export function useNavigationController(
             occupancyVoxelM: normalizedOfflineMapOccupancyVoxel(),
             maxPoints: normalizedOfflineMapMaxPoints(),
             maxVoxels: normalizedOfflineMapMaxVoxels(),
-          })
-        : await fetchRosNavOfflineMapPreview(
-            pcdPath,
-            formValues.offline_map_yaml?.trim() || "",
-            formValues.offline_map_pgm?.trim() || "",
-            String(normalizedOfflineMapVoxelLeaf()),
-            String(normalizedOfflineMapOccupancyVoxel()),
-            String(normalizedOfflineMapMaxPoints()),
-            String(normalizedOfflineMapMaxVoxels()),
-          );
+          });
+      } else {
+        const jobId = await runNavPreviewJob("pcd", {
+          pcd_path: pcdPath,
+          map_yaml_path: formValues.offline_map_yaml?.trim() || "",
+          map_pgm_path: formValues.offline_map_pgm?.trim() || "",
+          voxel_leaf_m: normalizedOfflineMapVoxelLeaf(),
+          occupancy_voxel_m: normalizedOfflineMapOccupancyVoxel(),
+          max_points: normalizedOfflineMapMaxPoints(),
+          max_voxels: normalizedOfflineMapMaxVoxels(),
+        }, signal, status => onProgress?.(status.stage, status.percent));
+        onProgress?.("传输离线点云", 95);
+        result = await fetchNavPcdPreviewResult(jobId, signal, (received, total) =>
+          onProgress?.(`传输离线点云 · ${(received / 1048576).toFixed(1)} MiB`,
+            total > 0 ? 95 + Math.min(4, Math.floor(4 * received / total)) : null));
+      }
+      if (signal.aborted) throw new DOMException("地图加载已取消", "AbortError");
+      onProgress?.("更新三维主视图", 99);
       offlineMapPreview.value = result;
       offlineMapDisplayMode.value = normalizedOfflineMapDisplayMode();
       const attachResult =
@@ -2756,9 +2787,10 @@ export function useNavigationController(
       offlineMapMessage.value =
         attachResult?.message ||
         `已加载离线地图点云: ${result.pcd.sampled_count} / ${result.pcd.input_points} 点`;
+      onProgress?.("加载完成", 100);
     } catch (error) {
       const message = (error as Error).message;
-      offlineMapMessage.value =
+      offlineMapMessage.value = (error as Error).name === "AbortError" ? "已取消离线点云加载。" :
         message === "Not Found" || message.includes("404")
           ? "离线地图点云加载失败: 当前后端还没有加载离线地图接口，请重启 backend 后再试。"
           : `离线地图点云加载失败: ${message}`;

@@ -1,14 +1,18 @@
 <!-- 功能说明：platform 全屏工作台；业务操作保留旧控制器语义并分组放入玻璃面板。 -->
 <script setup lang="ts">
-import { ref, shallowRef, computed, watch, reactive } from "vue";
+import { ref, shallowRef, computed, watch, reactive, onBeforeUnmount } from "vue";
 import { useMapping } from "../composables/useMapping";
 import { useTaskNavigation } from "../composables/useTaskNavigation";
+import type { NavigationProtocol } from "../lib/rosNavigationTransport";
+import type { NavViewerDisplay } from "../lib/ros/displayRegistry";
+import { DEFAULT_PCT_VISUAL_SETTINGS, type PctVisualSettings } from "../lib/scene/pctPreviewLayer";
 import { usePlatformTelemetry } from "../composables/usePlatformTelemetry";
 import {
   isDetailsOpen,
   onDetailsToggle,
 } from "../composables/usePersistentDetails";
-import { openLocalPath, buildBackendImageUrl } from "../api/client";
+import { openLocalPath, buildBackendImageUrl, fetchNavPctPreviewResult, type PctMapPreview } from "../api/client";
+import { runNavPreviewJob } from "../lib/navPreviewLoader";
 import {
   Settings,
   RotateCcw,
@@ -38,6 +42,7 @@ import MappingWorkspace from "../components/MappingWorkspace.vue";
 import type { RasterVisualState } from "../lib/mapping/rasterMap";
 import ViewAxis from "../components/ViewAxis.vue";
 import { useToolbarPlacement } from "../composables/useToolbarPlacement";
+import { useClipDockPlacement } from "../composables/useClipDockPlacement";
 import type { TaskPoint } from "../lib/navigationTasks";
 import type { PointActionExecutor } from "../lib/navigationRunner";
 import DemoDock from "../components/DemoDock.vue";
@@ -217,9 +222,13 @@ function rotateAxisView(dx: number, dy: number) { navViewerRef.value?.rotateAxis
 const mappingCropActive = ref(false);
 const mappingCropVertices = ref(0);
 const mappingCropInside = ref(true);
-function handleMappingCrop(active: boolean, inside: boolean) {
+const mappingCropPointMode = ref(false);
+const mappingCropReferenceMode = ref(false);
+function handleMappingCrop(active: boolean, inside: boolean, pointMode = false, referenceMode = false) {
   mappingCropActive.value = active;
   mappingCropInside.value = inside;
+  mappingCropPointMode.value = active && pointMode;
+  mappingCropReferenceMode.value = active && referenceMode;
   mappingCropVertices.value = 0;
 }
 const rosConnectionReady = computed(() => connectionEnabled.value && rosDataSourceConfigLoaded.value);
@@ -276,8 +285,170 @@ const { batteryText, speedText } = usePlatformTelemetry(
   rosConnectionReady,
   formValues,
 );
-const { transport: taskTransport, status: taskNavigationStatus } =
-  useTaskNavigation(rosConnectionReady, formValues);
+const navigationProtocolKey = "ros-platform.navigation-protocol.v1";
+function restoreNavigationProtocol(): NavigationProtocol {
+  try { return localStorage.getItem(navigationProtocolKey) === "pct" ? "pct" : "nav2"; }
+  catch { return "nav2"; }
+}
+const navigationProtocol = ref<NavigationProtocol>(restoreNavigationProtocol());
+watch(navigationProtocol, value => {
+  try { localStorage.setItem(navigationProtocolKey, value); }
+  catch (error) { console.warn("无法保存全局规划模式", error); }
+});
+const { transport: taskTransport, status: taskNavigationStatus,
+  bodyHeight: pctParameterHeight, bodyHeightSource: pctParameterSource } =
+  useTaskNavigation(rosConnectionReady, formValues, navigationProtocol);
+const pctBodyHeight = pctParameterHeight;
+const pctHeightSource = pctParameterSource;
+const pctMap = shallowRef<PctMapPreview | null>(null);
+const pctMapLoading = ref(false);
+const pctMapMessage = ref("");
+const pctMapLayer = ref("all");
+const pctMapVisible = reactive({ ground: true, blocked: true, traversable: true, ceiling: false });
+const pctDisplayMode = ref<"voxel" | "pointcloud" | "render">("pointcloud");
+const pctPreviewBudgetKey = "ros-platform-pct-preview-budget";
+function restorePctPreviewBudget() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(pctPreviewBudgetKey) || "null");
+    return {
+      maxPoints: Number.isInteger(saved?.maxPoints) && saved.maxPoints >= 1000 && saved.maxPoints <= 1000000 ? saved.maxPoints : 100000,
+      maxVoxels: Number.isInteger(saved?.maxVoxels) && saved.maxVoxels >= 1000 && saved.maxVoxels <= 200000 ? saved.maxVoxels : 100000,
+    };
+  } catch { return { maxPoints: 100000, maxVoxels: 100000 }; }
+}
+const pctPreviewBudget = reactive(restorePctPreviewBudget());
+watch(pctPreviewBudget, budget => {
+  if (!Number.isInteger(budget.maxPoints) || budget.maxPoints < 1000 || budget.maxPoints > 1000000 ||
+      !Number.isInteger(budget.maxVoxels) || budget.maxVoxels < 1000 || budget.maxVoxels > 200000) return;
+  try { localStorage.setItem(pctPreviewBudgetKey, JSON.stringify(budget)); }
+  catch (error) { console.warn("无法保存 PCT 预览预算", error); }
+});
+const pctVisualStorageKey = "ros-platform-pct-visual-settings";
+function restorePctVisualSettings(): PctVisualSettings {
+  try {
+    const saved = JSON.parse(localStorage.getItem(pctVisualStorageKey) || "null");
+    if (!saved || typeof saved !== "object") return { ...DEFAULT_PCT_VISUAL_SETTINGS };
+    const restored = { ...DEFAULT_PCT_VISUAL_SETTINGS, ...saved };
+    if (!Number.isFinite(restored.pointSize) || restored.pointSize < 0.005 || restored.pointSize > 1)
+      restored.pointSize = DEFAULT_PCT_VISUAL_SETTINGS.pointSize;
+    for (const key of ["groundColor", "blockedColor", "traversableColor", "ceilingColor"] as const)
+      if (typeof restored[key] !== "string" || !/^#[0-9a-fA-F]{6}$/.test(restored[key]))
+        restored[key] = DEFAULT_PCT_VISUAL_SETTINGS[key];
+    return restored;
+  } catch { return { ...DEFAULT_PCT_VISUAL_SETTINGS }; }
+}
+const pctVisualSettings = reactive(restorePctVisualSettings());
+watch(pctVisualSettings, settings => {
+  navViewerRef.value?.setPctMapVisualSettings({ ...settings });
+  try { localStorage.setItem(pctVisualStorageKey, JSON.stringify(settings)); }
+  catch (error) { console.warn("无法保存 PCT 预览外观", error); }
+});
+const settingsSaveMessage = ref("");
+let pctMapLoadRevision = 0;
+const mapLoadActivity = ref<{ kind: "pct" | "pcd"; stage: string; percent: number | null;
+  controller: AbortController } | null>(null);
+function updateMapLoadActivity(controller: AbortController, stage: string, percent: number | null) {
+  if (mapLoadActivity.value?.controller === controller)
+    mapLoadActivity.value = { ...mapLoadActivity.value,
+      stage: controller.signal.aborted ? "正在取消加载…" : percent !== null && percent >= 99 ? "正在解析并切换预览…" : stage,
+      percent };
+}
+function cancelMapLoad() {
+  const activity = mapLoadActivity.value;
+  if (!activity || activity.controller.signal.aborted) return;
+  updateMapLoadActivity(activity.controller, "正在取消加载…", activity.percent);
+  activity.controller.abort();
+}
+onBeforeUnmount(cancelMapLoad);
+
+async function startOfflineMapLoad() {
+  if (mapLoadActivity.value) return;
+  const controller = new AbortController();
+  mapLoadActivity.value = { kind: "pcd", stage: "准备加载离线点云", percent: 0, controller };
+  try {
+    await loadOfflineMapPointCloud((stage, percent) => updateMapLoadActivity(controller, stage, percent), controller.signal);
+  } finally {
+    if (mapLoadActivity.value?.controller === controller) mapLoadActivity.value = null;
+  }
+}
+
+/** 只把可信后端本机路径交给读取服务；显示样本不充当完整导航地图。 */
+async function loadPctMap() {
+  const path = formValues.pct_map_path?.trim();
+  if (!path) { pctMapMessage.value = "请先选择后端电脑上的 PCT .pickle 缓存。"; return; }
+  if (mapLoadActivity.value) return;
+  if (!Number.isInteger(pctPreviewBudget.maxPoints) || pctPreviewBudget.maxPoints < 1000 || pctPreviewBudget.maxPoints > 1000000 ||
+      !Number.isInteger(pctPreviewBudget.maxVoxels) || pctPreviewBudget.maxVoxels < 1000 || pctPreviewBudget.maxVoxels > 200000) {
+    pctMapMessage.value = "预览点数须为 1000～1000000 的整数，最大 voxel 须为 1000～200000 的整数。";
+    return;
+  }
+  const controller = new AbortController();
+  mapLoadActivity.value = { kind: "pct", stage: "准备读取 PCT 缓存", percent: 0, controller };
+  const revision = ++pctMapLoadRevision;
+  pctMapLoading.value = true;
+  pctMapMessage.value = "正在读取 PCT 层析缓存…";
+  try {
+    const layer = pctMapLayer.value === "all" ? null : Number(pctMapLayer.value);
+    const jobId = await runNavPreviewJob("pct", { path, body_height: pctBodyHeight.value ?? 0.5,
+      max_points: pctPreviewBudget.maxPoints, layer }, controller.signal,
+    status => updateMapLoadActivity(controller, status.stage, status.percent));
+    const preview = await fetchNavPctPreviewResult(jobId, controller.signal, (received, total) =>
+      updateMapLoadActivity(controller, `传输 PCT 图层 · ${(received / 1048576).toFixed(1)} MiB`,
+        total > 0 ? 95 + Math.min(4, Math.floor(4 * received / total)) : null));
+    if (revision !== pctMapLoadRevision) return;
+    updateMapLoadActivity(controller, "更新三维主视图", 99);
+    navViewerRef.value?.attachPctMapPreview(preview, pctPreviewBudget.maxVoxels);
+    navViewerRef.value?.setPctMapLayers(pctMapVisible);
+    navViewerRef.value?.setPctMapVisualSettings({ ...pctVisualSettings });
+    navViewerRef.value?.setClipTarget("pct");
+    pctMap.value = preview;
+    pctMapMessage.value = `已加载 ${preview.shape[0]} 层；地表 ${preview.maps.ground.points} 点、可通行 ${preview.maps.traversable.points} 点。`;
+  } catch (error) {
+    if (revision === pctMapLoadRevision) {
+      pctMapMessage.value = (error as Error).name === "AbortError" ? "已取消 PCT 缓存加载。" : (error as Error).message;
+    }
+  } finally {
+    if (revision === pctMapLoadRevision) pctMapLoading.value = false;
+    if (mapLoadActivity.value?.controller === controller) mapLoadActivity.value = null;
+  }
+}
+watch(pctBodyHeight, value => {
+  if (pctMap.value && value && Math.abs(pctMap.value.body_height - value) > 0.001)
+    void loadPctMap();
+});
+function clearPctMap() {
+  if (mapLoadActivity.value?.kind === "pct") cancelMapLoad();
+  pctMapLoadRevision++;
+  pctMapLoading.value = false;
+  navViewerRef.value?.clearPctMapPreview();
+  pctMap.value = null;
+  pctMapMessage.value = "已清除 PCT 层析预览。";
+}
+function updatePctMapLayers() { navViewerRef.value?.setPctMapLayers(pctMapVisible); }
+async function savePlatformSettings() {
+  settingsSaveMessage.value = "正在保存页面配置…";
+  try {
+    await saveRosNavConfig();
+    await customCommands.saveSettings();
+    settingsSaveMessage.value = "页面配置与本机 SSH 凭据已保存。";
+  } catch (error) { settingsSaveMessage.value = `保存未完成：${(error as Error).message}`; }
+}
+const navigationDisplays = computed<NavViewerDisplay[]>(() => {
+  if (navigationProtocol.value !== "pct" || workspaceMode.value !== "navigation") return navMainDisplays.value;
+  const displays = navMainDisplays.value.filter(display => display.topic !== "/plan");
+  if (displays.some(display => display.topic === "/pct_path")) return displays;
+  return [...displays, { topic: "/pct_path", messageType: "nav_msgs/msg/Path",
+    label: "PCT 三维全局路线", kind: "path", color: "#e49a62" }];
+});
+function switchNavigationProtocol(value: NavigationProtocol) {
+  if (value === navigationProtocol.value) return;
+  try {
+    taskTransport.setProtocol(value);
+    navigationProtocol.value = value;
+  } catch (error) {
+    taskPanel.value?.notifyProtocolError((error as Error).message);
+  }
+}
 const activeDrawer = ref("");
 const poseHelperHint =
   "直接拖动箭头或平面移动，拖动外侧圆环旋转，无需切换模式。";
@@ -295,8 +466,12 @@ function switchWorkspace(mode: "localization" | "navigation" | "mapping") {
   activeDrawer.value = "";
   taskPicking.value = false;
   mappingCropActive.value = false;
+  mappingCropPointMode.value = false;
+  mappingCropReferenceMode.value = false;
   mappingCropVertices.value = 0;
   workspaceMode.value = mode;
+  if (mode === "navigation" && pctMap.value) navViewerRef.value?.setClipTarget("pct");
+  if (mode === "localization" && offlineMapPreview.value) navViewerRef.value?.setClipTarget("offline");
 }
 /** 工具带抽屉按钮：点击已打开的抽屉时收起，便于配合场景反复操作。 */
 function toggleDrawer(id: string) {
@@ -305,16 +480,19 @@ function toggleDrawer(id: string) {
 // 右侧工具面板：单值互斥展开，null 表示全部收起
 type SideToolId = "topics" | "offlineClip" | "commands";
 const activeSideTool = ref<SideToolId | null>("topics");
+const clipDockPlacement = useClipDockPlacement(workspaceElement, workspaceMode, activeSideTool);
 /** 右侧工具栏注册表：新增工具面板时在此追加定义即可接入互斥展开。 */
 const sideTools = computed<
   { id: SideToolId; label: string; icon: typeof Radio; enabled: boolean }[]
->(() => [
+>(() => workspaceMode.value === "navigation" ? [
+  { id: "offlineClip", label: "地图裁剪", icon: SlidersHorizontal, enabled: Boolean(pctMap.value || offlineMapPreview.value) },
+] : [
   { id: "topics", label: "话题列表", icon: Radio, enabled: true },
   {
     id: "offlineClip",
     label: "地图裁剪",
     icon: SlidersHorizontal,
-    enabled: Boolean(offlineMapPreview.value),
+    enabled: Boolean(offlineMapPreview.value || pctMap.value),
   },
   { id: "commands", label: "自定义指令", icon: TerminalSquare, enabled: true },
 ]);
@@ -328,9 +506,13 @@ watch([workspaceMode, activeSideTool], ([mode, tool]) => {
 watch(offlineMapPreview, (preview) => {
   if (preview && activeSideTool.value !== "offlineClip") {
     activeSideTool.value = "offlineClip";
-  } else if (!preview && activeSideTool.value === "offlineClip") {
+  } else if (!preview && !pctMap.value && activeSideTool.value === "offlineClip") {
     activeSideTool.value = "topics";
   }
+});
+watch(pctMap, preview => {
+  if (preview && workspaceMode.value === "navigation") activeSideTool.value = "offlineClip";
+  else if (!preview && !offlineMapPreview.value && activeSideTool.value === "offlineClip") activeSideTool.value = "topics";
 });
 const demoDock = ref<InstanceType<typeof DemoDock>>();
 const selectedTopic = ref("/plan");
@@ -446,7 +628,9 @@ function dropTopicFromPanel(topicKey: string) {
   <main
     ref="workspaceElement"
     class="navigation-workspace"
-    :style="{ '--glass-alpha': visual.hudOpacity }"
+    :class="{ 'clip-dock-overlay': workspaceMode === 'navigation' && activeSideTool === 'offlineClip' && clipDockPlacement.overlay,
+      'mapping-clip-open': workspaceMode === 'mapping' && mapping.clipPanelOpen && !mapping.running && !!mapping.clipBounds }"
+    :style="{ '--glass-alpha': visual.hudOpacity, '--nav-clip-tools-right': `${clipDockPlacement.toolsRight}px`, '--nav-clip-widget-right': `${clipDockPlacement.widgetRight}px` }"
   >
     <div class="scene-fill">
       <Nav3DViewer
@@ -466,15 +650,26 @@ function dropTopicFromPanel(topicKey: string) {
         @raster-stroke-end="mappingPanel?.endRasterStroke()"
         :mapping-focus-token="mappingFocusToken"
         :mapping-crop-active="workspaceMode === 'mapping' && mappingCropActive"
+        :mapping-crop-point-mode="mappingCropPointMode"
+        :mapping-crop-reference-mode="mappingCropReferenceMode"
         :mapping-crop-inside="mappingCropInside"
-        @mapping-crop="mapping.preview($event); mappingCropActive = false"
+        :mapping-clip-bounds="workspaceMode === 'mapping' ? mapping.clipBounds : null"
+        :mapping-clip-original="workspaceMode === 'mapping' ? mapping.clipOriginal : null"
+        :mapping-clip-panel-open="workspaceMode === 'mapping' && mapping.clipPanelOpen && !mapping.running"
+        :mapping-repair-editable="workspaceMode === 'mapping' && mapping.offlineReady && !mapping.running && !mapping.busy && !mappingCropActive && !rasterVisual?.editing"
+        @mapping-clip-change="mapping.setClipBounds($event)"
+        @mapping-repair-vertex-move="(target, region, index, position) => mappingPanel?.moveRepairVertex(target, region, index, position)"
+        @mapping-crop="mappingPanel?.acceptCrop($event); mappingCropActive = false"
+        @mapping-cloud-polygon="mappingPanel?.acceptCloudSelection($event); mappingCropActive = false"
+        @mapping-point-miss="mappingPanel?.reportPointMiss()"
         @mapping-crop-vertices="mappingCropVertices = $event"
         @view-orientation="viewQuaternion = $event"
-        @mapping-camera="(position, distance) => mapping.setCamera(position, distance)"
+        @mapping-camera="(position, distance, matrix) => mapping.setCamera(position, distance, matrix)"
         :robot-pose-frame="formValues.robot_tf_frame || 'body'"
         :map-topic="formValues.map_topic || '/debug/loaded_pointcloud_map'"
         :map-topic-type="rosTopicOptions.find(item => item.key === formValues.map_topic)?.type || (formValues.map_topic === '/map' ? 'nav_msgs/msg/OccupancyGrid' : 'sensor_msgs/msg/PointCloud2')"
-        :displays="workspaceMode === 'mapping' ? [] : navMainDisplays"
+        :displays="workspaceMode === 'mapping' ? [] : navigationDisplays"
+        :navigation-protocol="navigationProtocol"
         :interaction-mode="
           workspaceMode === 'navigation'
             ? taskPicking
@@ -499,13 +694,27 @@ function dropTopicFromPanel(topicKey: string) {
           normalizedInitialPoseGroundMaxSlope()
         "
         :offline-clip-panel-open="
-          workspaceMode === 'localization' && activeSideTool === 'offlineClip'
+          (workspaceMode === 'localization' || workspaceMode === 'navigation') && activeSideTool === 'offlineClip'
         "
+        :pct-display-mode="pctDisplayMode"
+        @pct-display-mode-change="pctDisplayMode = $event"
         @interaction-complete="handleNavViewerInteraction"
         @tf-frames-change="handleTfFramesChange"
         @ros-log="handleRosRuntimeLog"
       />
     </div>
+    <Teleport to="body">
+      <div v-if="mapLoadActivity" class="glass map-load-float" :style="{ '--glass-alpha': visual.hudOpacity }" role="status" aria-live="polite">
+        <div class="map-load-float-head"><strong>{{ mapLoadActivity.kind === 'pct' ? '加载 PCT 层析缓存' : '加载离线点云' }}</strong>
+          <button type="button" class="secondary-btn small" :disabled="mapLoadActivity.controller.signal.aborted || (mapLoadActivity.percent !== null && mapLoadActivity.percent >= 99)" @click="cancelMapLoad">
+            {{ mapLoadActivity.controller.signal.aborted ? '取消中…' : mapLoadActivity.percent !== null && mapLoadActivity.percent >= 99 ? '完成中…' : '取消加载' }}
+          </button>
+        </div>
+        <small>{{ mapLoadActivity.stage }}</small>
+        <progress v-if="mapLoadActivity.percent !== null" :value="mapLoadActivity.percent" max="100"></progress>
+        <small v-if="mapLoadActivity.percent !== null">{{ mapLoadActivity.percent }}%</small>
+      </div>
+    </Teleport>
     <div class="workspace-mode-switch glass" role="group" aria-label="工作模式">
       <button
         :class="{ active: workspaceMode === 'localization' }"
@@ -538,12 +747,16 @@ function dropTopicFromPanel(topicKey: string) {
       :point-action-executor="pointActionExecutor"
       :command-presets="customCommands.items.value"
       :navigation-status="taskNavigationStatus"
+      :protocol="navigationProtocol"
+      :pct-height-source="pctHeightSource"
+      :pct-map-loaded="!!pctMap"
+      @protocol-change="switchNavigationProtocol"
       @picking="taskPicking = $event"
       @points="taskPoints = $event"
     />
     <MappingWorkspace ref="mappingPanel" :active="workspaceMode === 'mapping'" :controller="mapping"
       @raster-change="rasterVisual = $event"
-      :crop-active="mappingCropActive" :crop-vertices="mappingCropVertices" @focus="mappingFocusToken++"
+      :crop-active="mappingCropActive" :crop-vertices="mappingCropVertices" :crop-point-mode="mappingCropPointMode" :crop-reference-mode="mappingCropReferenceMode" @focus="mappingFocusToken++"
       @crop="handleMappingCrop" @crop-finish="navViewerRef?.completeMappingCrop()"
       @crop-undo="navViewerRef?.undoMappingCropVertex()" />
     <div class="platform-top-left">
@@ -643,8 +856,9 @@ function dropTopicFromPanel(topicKey: string) {
     ></Transition>
     <Transition name="workspace-fade"
       ><div
-        v-show="workspaceMode === 'localization'"
+        v-show="workspaceMode === 'localization' || workspaceMode === 'navigation'"
         class="nav-side-tools glass"
+        :class="{ 'navigation-tools': workspaceMode === 'navigation' }"
       >
         <button
           v-for="tool in sideTools"
@@ -832,7 +1046,8 @@ function dropTopicFromPanel(topicKey: string) {
         </form>
       </template
       ><template v-if="activeDrawer === 'settings'"
-        ><section class="layout-preference">
+        ><div class="button-row platform-settings-save"><button type="button" class="primary-btn" @click="savePlatformSettings">保存当前页面配置</button><small>{{ settingsSaveMessage }}</small></div>
+        <section class="layout-preference">
           <label class="field"
             ><span>分辨率 / 布局预设</span>
             <select
@@ -881,7 +1096,6 @@ function dropTopicFromPanel(topicKey: string) {
             <button class="primary-btn" @click="connect">
               {{ platformState.connected ? "重新连接" : "连接 ROS" }}</button
             ><button @click="inspectRosNavSource">检测接入</button
-            ><button @click="saveRosNavConfig()">保存配置</button
             ><button @click="returnDemo">返回演示</button>
           </div>
           <p class="feedback">{{ rosSharedSessionStats.message }}</p>
@@ -909,13 +1123,72 @@ function dropTopicFromPanel(topicKey: string) {
           <label class="field">SSH 密码<input v-model="customCommands.settings.value.password" class="text-field" type="password" autocomplete="off" /></label>
           <label class="field">执行前加载环境（每行一条命令）<textarea v-model="customCommands.settings.value.initCommand" class="text-field custom-command-payload" rows="5" maxlength="2048" spellcheck="false" placeholder="source /opt/ros/humble/setup.bash&#10;source ~/robot_ws/install/setup.bash"></textarea></label>
           <label v-if="!remoteCommandLocalPage" class="field">局域网远程命令访问令牌<input v-model="customCommands.settings.value.accessToken" class="text-field" type="password" autocomplete="off" /></label>
-          <p class="feedback">SSH 密码和访问令牌只保存在当前页面内存，刷新后需重填。局域网远程命令须通过 HTTPS/WSS 访问。</p>
+          <p class="feedback">点击设置顶部保存后，SSH 密码和访问令牌会加密保存于当前浏览器；同源页面脚本仍可能读取，请仅在可信设备使用。局域网远程命令仍须 HTTPS/WSS。</p>
         </details>
         <details
           :open="isDetailsOpen('settings-offline-map', false)"
           @toggle="onDetailsToggle('settings-offline-map', $event)"
         >
           <summary>离线地图</summary>
+          <div class="nav-control-card nav-offline-map-card">
+            <div class="nav-control-card-head">
+              <div class="result-title">PCT 层析缓存</div>
+              <div class="section-subtitle">仅加载可信来源的 .pickle；后端保留全量格，主视图按预算抽样显示。</div>
+            </div>
+            <label class="nav-display-config-item"><span class="kv-key">后端本机 .pickle 路径</span>
+              <div class="field-row"><input v-model="formValues.pct_map_path" class="field-input" placeholder="复制到平台后端电脑后的路径" />
+                <button class="field-browse-btn" type="button" @click="browseField('pct_map_path', 'PCT 层析缓存')">选择</button></div>
+            </label>
+            <div class="offline-map-param-grid">
+              <label class="nav-display-config-item"><span class="kv-key">缓存层（索引）</span>
+                <PlatformSelect :model-value="pctMapLayer" label="PCT 缓存层" :options="[{value:'all',label:'全部层'}, ...Array.from({length: pctMap?.shape[0] || 0}, (_, index) => ({value:String(index),label:`第 ${index} 层`}))]" @update:model-value="pctMapLayer = String($event)" />
+              </label>
+              <span class="nav-display-config-item"><span class="kv-key">机高来源</span><small>{{ pctHeightSource || '未读取 PCT 参数，预览暂用 0.5 m；导航目标 Z 不自动修改。' }}</small></span>
+            </div>
+            <div class="offline-map-group-label"><span class="kv-key">预览采样与占据参数</span></div>
+            <div class="offline-map-param-grid">
+              <label class="nav-display-config-item"><span class="kv-key">每类最大点数</span>
+                <input v-model.number="pctPreviewBudget.maxPoints" class="field-input" type="number" min="1000" max="1000000" step="1000" />
+              </label>
+              <label class="nav-display-config-item"><span class="kv-key">最大 voxel</span>
+                <input v-model.number="pctPreviewBudget.maxVoxels" class="field-input" type="number" min="1000" max="200000" step="1000" />
+              </label>
+            </div>
+            <p class="feedback">每类最大点数分别用于地表、可通行机体和顶面；全部层时在各层间均分。上限 100 万是浏览器预览保护，并非 pickle 读取上限；高预算可能占用数百 MiB 内存。voxel 预算仅影响占据网格和渲染；参数修改后需重新加载。</p>
+            <div class="button-row"><button type="button" class="primary-btn" :disabled="!!mapLoadActivity" @click="loadPctMap">{{ pctMapLoading ? '加载中…' : '加载层析缓存' }}</button>
+              <button type="button" :disabled="!pctMap" @click="clearPctMap">清除</button></div>
+            <div class="segmented-control offline-map-display-mode" role="group" aria-label="PCT 层析显示模式">
+              <button v-for="option in [{value:'voxel',label:'占据网格'}, {value:'pointcloud',label:'点云'}, {value:'render',label:'渲染'}]" :key="option.value" type="button"
+                :class="{ active: pctDisplayMode === option.value }" :disabled="!pctMap"
+                @click="pctDisplayMode = option.value as typeof pctDisplayMode">{{ option.label }}</button>
+            </div>
+            <div class="button-row pct-map-layers"><label><input v-model="pctMapVisible.ground" type="checkbox" @change="updatePctMapLayers" />普通地表</label>
+              <label><input v-model="pctMapVisible.blocked" type="checkbox" @change="updatePctMapLayers" />高代价区</label>
+              <label><input v-model="pctMapVisible.traversable" type="checkbox" @change="updatePctMapLayers" />可通行位置</label>
+              <label><input v-model="pctMapVisible.ceiling" type="checkbox" @change="updatePctMapLayers" />顶面</label></div>
+            <details class="pct-visual-settings">
+              <summary>预览点云外观</summary>
+              <div class="offline-map-param-grid">
+                <label class="nav-display-config-item"><span class="kv-key">点大小 m</span>
+                  <input v-model.number="pctVisualSettings.pointSize" class="field-input" type="number" min="0.005" max="1" step="0.005" />
+                </label>
+                <label class="nav-display-config-item"><span class="kv-key">普通地表</span>
+                  <input v-model="pctVisualSettings.groundColor" class="field-input color-input" type="color" />
+                </label>
+                <label class="nav-display-config-item"><span class="kv-key">高代价／净空不足</span>
+                  <input v-model="pctVisualSettings.blockedColor" class="field-input color-input" type="color" />
+                </label>
+                <label class="nav-display-config-item"><span class="kv-key">可通行机体位置</span>
+                  <input v-model="pctVisualSettings.traversableColor" class="field-input color-input" type="color" />
+                </label>
+                <label class="nav-display-config-item"><span class="kv-key">顶面</span>
+                  <input v-model="pctVisualSettings.ceilingColor" class="field-input color-input" type="color" />
+                </label>
+              </div>
+              <p class="feedback">默认灰色为地表、红色为高代价或净空不足、绿色为可通行机体位置、蓝色为顶面。颜色调整也会同步到抽样占据网格；点大小只影响点云模式，不修改 pickle 或导航判定。</p>
+            </details>
+            <p class="feedback">{{ pctMapMessage || '尚未加载层析缓存；不影响手动打点。' }}</p>
+          </div>
           <div class="nav-control-card nav-offline-map-card">
             <div class="nav-control-card-head">
               <div class="result-title">离线地图点云</div>
@@ -1124,8 +1397,8 @@ function dropTopicFromPanel(topicKey: string) {
                 <button
                   class="primary-btn"
                   type="button"
-                  :disabled="offlineMapLoading"
-                  @click="loadOfflineMapPointCloud"
+                  :disabled="!!mapLoadActivity"
+                  @click="startOfflineMapLoad"
                 >
                   {{ offlineMapLoading ? "加载中..." : "加载离线点云" }}
                 </button>
@@ -2435,6 +2708,16 @@ function dropTopicFromPanel(topicKey: string) {
 .custom-command-payload { min-height: 116px; resize: vertical; line-height: 1.5; }
 .custom-command-form-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
 .settings-shared-host { padding: 10px 0 12px; border-bottom: 1px solid #ffffff80; }
+.platform-settings-save { align-items: center; justify-content: space-between; padding: 0 0 12px; border-bottom: 1px solid #ffffff80; }
+.platform-settings-save small { color: #74776c; font-size: 11px; }
+.pct-map-layers { flex-wrap: wrap; gap: 10px; }
+.pct-map-layers label { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
+.map-load-float { position: fixed; z-index: 100; left: 50%; bottom: 100px; transform: translateX(-50%);
+  width: min(350px, calc(100% - 32px)); padding: 12px 14px; display: grid; gap: 7px; border-radius: 18px; }
+.map-load-float-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.map-load-float-head strong { font-size: 13px; }
+.map-load-float small { color: #77736c; font-size: 11px; overflow-wrap: anywhere; }
+.map-load-float progress { width: 100%; height: 5px; accent-color: #77886b; }
 .settings-shared-host .feedback { margin: 5px 0 0; overflow-wrap: anywhere; }
 .workspace-fade-enter-active,
 .workspace-fade-leave-active {

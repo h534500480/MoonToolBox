@@ -912,6 +912,12 @@ function summarizeMessage(panel: NavPanelItem, message: any) {
     if (topic === "/nav2_status" && parsed) {
       return `state=${parsed.state ?? "-"} / ready=${parsed.ready_for_next_goal ?? "-"} / localization=${parsed.localization_status ?? "-"}`;
     }
+    if (topic === "/nav_status" && parsed) {
+      return `state=${parsed.state ?? "-"} / ready=${parsed.nav_ready ?? "-"} / goal=${parsed.goal_context?.request_planid ?? "-"}`;
+    }
+    if (topic === "/nav_goal_context" && parsed) {
+      return `active=${parsed.goal_active ?? "-"} / result=${parsed.last_result ?? "-"} / goal=${parsed.request_planid ?? "-"}`;
+    }
     if (topic === "/nav2_goal_context" && parsed) {
       return `active=${parsed.active ?? "-"} / paused_by_user=${parsed.paused_by_user ?? "-"} / request_planid=${parsed.request_planid ?? "-"}`;
     }
@@ -1075,6 +1081,41 @@ function buildPanelVisualization(
     };
   }
 
+  if (topic === "/nav_status" && typeof message?.data === "string") {
+    const parsed = tryParseJsonString(message.data) ?? {};
+    const goal = parsed.goal_context ?? {};
+    return {
+      chartTitle: "PCT 导航状态", metricSeries: [],
+      badges: [
+        { label: "state", value: String(parsed.state ?? "-"), tone: toneForStatusText(String(parsed.state ?? "")) },
+        { label: "ready", value: String(parsed.nav_ready ?? "-"), tone: toneForBoolean(parsed.nav_ready) },
+        { label: "active", value: String(goal.goal_active ?? "-"), tone: toneForBoolean(goal.goal_active) },
+        { label: "paused", value: String(goal.paused_by_user ?? "-"), tone: toneForBoolean(goal.paused_by_user) },
+      ],
+      keyValues: [
+        { key: "goal", value: String(goal.request_planid ?? "-") },
+        { key: "result", value: String(goal.last_result ?? "-") },
+        { key: "reason", value: String(parsed.last_reason ?? "-") },
+        { key: "recoveries", value: String(parsed.number_of_recoveries ?? "-") },
+      ], pointCloudPreview: null, imuPreview: null,
+    };
+  }
+  if (topic === "/nav_goal_context" && typeof message?.data === "string") {
+    const goal = tryParseJsonString(message.data) ?? {};
+    return {
+      chartTitle: "PCT 目标上下文", metricSeries: [],
+      badges: [
+        { label: "active", value: String(goal.goal_active ?? "-"), tone: toneForBoolean(goal.goal_active) },
+        { label: "accepted", value: String(goal.goal_accepted ?? "-"), tone: toneForBoolean(goal.goal_accepted) },
+        { label: "paused", value: String(goal.paused_by_user ?? "-"), tone: toneForBoolean(goal.paused_by_user) },
+      ],
+      keyValues: [
+        { key: "goal", value: String(goal.request_planid ?? "-") },
+        { key: "result", value: String(goal.last_result ?? "-") },
+        { key: "z", value: goal.z == null ? "-" : String(goal.z) },
+      ], pointCloudPreview: null, imuPreview: null,
+    };
+  }
   if (topic === "/nav2_status" && typeof message?.data === "string") {
     const parsed = tryParseJsonString(message.data) ?? {};
     const speed = safeNumber(parsed.robot_speed_mps);

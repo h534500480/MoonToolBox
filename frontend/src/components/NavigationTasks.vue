@@ -17,6 +17,7 @@ import {
   MapPin,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   FolderOpen,
   Download,
   Play,
@@ -28,6 +29,7 @@ import {
 import {
   createTaskId,
   parseTasks,
+  taskScenePoints,
   taskDistance,
   validTaskPose,
   validTaskPointAction,
@@ -49,6 +51,7 @@ import {
 import type { CustomCommand } from "../lib/customCommands";
 import PlatformSelect from "./PlatformSelect.vue";
 import type { NavigationConnectionState } from "../lib/rosNavigationTransport";
+import type { NavigationProtocol } from "../lib/rosNavigationTransport";
 import { interaction } from "../platform/interaction";
 import {
   canUseNativeRosFilePicker,
@@ -63,10 +66,14 @@ const props = defineProps<{
   pointActionExecutor?: PointActionExecutor;
   commandPresets?: CustomCommand[];
   navigationStatus?: NavigationConnectionState;
+  protocol?: NavigationProtocol;
+  pctHeightSource?: string;
+  pctMapLoaded?: boolean;
 }>();
 const emit = defineEmits<{
   picking: [value: boolean];
   points: [points: TaskPoint[]];
+  protocolChange: [value: NavigationProtocol];
 }>();
 const poseHelperHint =
   "拖动箭头或平面移动；红、绿、蓝圆环分别绕 X、Y、Z 轴旋转。";
@@ -128,16 +135,48 @@ onMounted(() => {
   document.addEventListener("pointerdown", dismissTransientMessage, true);
   document.addEventListener("click", dismissTransientMessage, true);
   document.addEventListener("keydown", dismissTransientMessage, true);
+  sidebarObserver = new ResizeObserver(updateProtocolPlacement);
+  if (sidebarElement.value) sidebarObserver.observe(sidebarElement.value);
+  window.addEventListener("resize", updateProtocolPlacement);
+  nextTick(updateProtocolPlacement);
 });
 onBeforeUnmount(() => {
   clearTimeout(messageTimer);
   document.removeEventListener("pointerdown", dismissTransientMessage, true);
   document.removeEventListener("click", dismissTransientMessage, true);
   document.removeEventListener("keydown", dismissTransientMessage, true);
+  sidebarObserver?.disconnect();
+  window.removeEventListener("resize", updateProtocolPlacement);
 });
 const collapsed = ref(false),
   filesOpen = ref(false),
   picking = ref(false);
+const sidebarElement = ref<HTMLElement | null>(null);
+const protocolExpanded = ref(false);
+const protocolNarrow = ref(false);
+const protocolPlacement = ref<Record<string, string>>({});
+let sidebarObserver: ResizeObserver | null = null;
+/** 浮窗跟随侧栏真实边界，窄屏改为侧栏的替代面板，避免覆盖任务列表。 */
+function updateProtocolPlacement() {
+  const sidebar = sidebarElement.value;
+  if (!sidebar || collapsed.value || !props.active) return;
+  const rect = sidebar.getBoundingClientRect();
+  const sideRoom = window.innerWidth - rect.right - 22;
+  const narrow = sideRoom < 185;
+  protocolNarrow.value = narrow;
+  const left = narrow ? rect.left : rect.right + 10;
+  const top = narrow ? rect.top : rect.top + 10;
+  protocolPlacement.value = {
+    left: `${Math.round(left)}px`,
+    top: `${Math.round(top)}px`,
+    width: `${Math.round(narrow ? rect.width : Math.min(230, sideRoom))}px`,
+    maxHeight: `${Math.max(120, Math.round(window.innerHeight - top - 18))}px`,
+  };
+}
+watch([collapsed, () => props.active], async () => {
+  await nextTick();
+  updateProtocolPlacement();
+});
 const draft = ref<TaskPoint | null>(null),
   hasPose = ref(false);
 const selectedCommandPreset = ref("");
@@ -152,7 +191,9 @@ function chooseCommandPreset(value: string | boolean) {
   persistMapDraft();
 }
 const pointSection = ref<HTMLElement | null>(null);
-/** 只滚动任务列表，不触发页面或三维工作区滚动；等待编辑面板布局完成。 */
+const detailsPanel = ref<HTMLElement | null>(null);
+const editorSection = ref<HTMLElement | null>(null);
+/** 列表与详情面板分别滚动，避免定位点位时把已露出的保存按钮带走。 */
 watch(
   () => draft.value,
   async (point) => {
@@ -160,22 +201,27 @@ watch(
     if (!id) return;
     await nextTick();
     requestAnimationFrame(() => {
-      const list =
-        pointSection.value?.querySelector<HTMLElement>(".task-points");
-      const row =
-        list &&
-        (Array.from(list.children).find(
-          (item) => (item as HTMLElement).dataset.pointId === id,
-        ) as HTMLElement | undefined);
-      if (!list || !row) return;
-      const bounds = list.getBoundingClientRect(),
-        target = row.getBoundingClientRect();
-      list.scrollTo({
-        top:
-          list.scrollTop +
-          target.top -
-          bounds.top -
-          (list.clientHeight - target.height) / 2,
+      const panel = detailsPanel.value;
+      const editor = editorSection.value;
+      if (!panel || !editor || draft.value?.id !== id) return;
+      const list = pointSection.value?.querySelector<HTMLElement>(".task-points");
+      const row = [...(list?.querySelectorAll<HTMLElement>(".task-point") || [])]
+        .find((item) => item.dataset.pointId === id);
+      if (list && row) {
+        const rowTop = list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top;
+        list.scrollTo({
+          top: rowTop - Math.max(0, (list.clientHeight - row.offsetHeight) / 2),
+          behavior: "smooth",
+        });
+      }
+      const panelTop = panel.getBoundingClientRect().top;
+      const editorTop = panel.scrollTop + editor.getBoundingClientRect().top - panelTop - 10;
+      const actions = editor.querySelector<HTMLElement>(".task-editor-actions");
+      const actionsBottom = actions
+        ? panel.scrollTop + actions.getBoundingClientRect().bottom - panelTop + 10
+        : editorTop;
+      panel.scrollTo({
+        top: Math.max(editorTop, actionsBottom - panel.clientHeight),
         behavior: "smooth",
       });
     });
@@ -269,7 +315,7 @@ async function confirmRecovery() {
 function singleTask(): NavigationTask | null {
   if (!singleTarget.value) return null;
   return { id: singleId.value, name: "单点导航", frame: props.frame,
-    createdAt: new Date().toISOString(), points: [{ ...singleTarget.value }], repeatCount: 1, loopIntervalSeconds: 0 };
+    planner: props.protocol ?? "nav2", createdAt: new Date().toISOString(), points: [{ ...singleTarget.value }], repeatCount: 1, loopIntervalSeconds: 0 };
 }
 async function cancelSingle(): Promise<boolean> {
   if (singleRunning.value) {
@@ -307,6 +353,19 @@ async function command(value: "start" | "pause" | "resume" | "cancel") {
     const target = singleMode.value ? singleTask() : task.value;
     if (!target || draft.value || target.frame !== props.frame || running.value)
       return;
+    if (target.planner && target.planner !== props.protocol) {
+      message.value = `此任务属于 ${target.planner === "pct" ? "PCT 3D" : "Nav2"} 模式，请先切换全局规划模式。`;
+      return;
+    }
+    if (props.protocol === "pct" && target.frame !== "map") {
+      message.value = "PCT 导航目标必须使用 map 坐标系。";
+      return;
+    }
+    if (props.protocol === "pct" && target.points.some(point =>
+      point.heightNeedsReview || !point.heightReference)) {
+      message.value = "PCT 点位存在未核对的高度；请加载层析缓存重新取点，或在点位编辑中确认 Z 和高度参考。";
+      return;
+    }
     await runner.start(target);
     if (singleMode.value && singleRunning.value) { picking.value = false; emit("picking", false); }
   } else if (!running.value && value === "pause" && canRecover.value) {
@@ -350,11 +409,11 @@ watch(
   { deep: true },
 );
 watch(
-  () => [props.active, props.frame, task.value, singleMode.value, singleTarget.value] as const,
+  () => [props.active, props.frame, task.value, singleMode.value, singleTarget.value, draft.value] as const,
   () => {
     emit(
       "points",
-      props.active ? (singleMode.value && !task.value ? (singleTarget.value ? [singleTarget.value] : []) : compatible.value ? task.value?.points || [] : []) : [],
+      props.active ? (singleMode.value && !task.value ? (singleTarget.value ? [singleTarget.value] : []) : compatible.value ? taskScenePoints(task.value?.points || [], draft.value) : []) : [],
     );
   },
   { deep: true, immediate: true },
@@ -381,6 +440,8 @@ async function selectTask(id: string) {
   if (singleMode.value && !(await cancelSingle())) return;
   cancelEdit();
   selectedId.value = id;
+  const planner = tasks.value.find(item => item.id === id)?.planner;
+  if (planner && planner !== props.protocol && !running.value) emit("protocolChange", planner);
 }
 function createTask() {
   if (!newName.value.trim()) {
@@ -402,6 +463,7 @@ function createTask() {
     name: newName.value.trim(),
     kind: newKind.value,
     frame: props.frame,
+    planner: props.protocol ?? "nav2",
     createdAt: new Date().toISOString(),
     points: [],
     repeatCount,
@@ -417,6 +479,8 @@ function createTask() {
 /** 先选择取点方式，再生成草稿，避免添加空坐标点。 */
 function beginAddPoint() {
   if (locked.value || !compatible.value) return;
+  if (props.protocol === "pct" && !props.pctMapLoaded)
+    message.value = "未加载 PCT pickle：可继续打点并手动设置目标 Z；建议先到平台设置 → 离线地图加载层析缓存。";
   cancelEdit();
   choosingPoint.value = true;
 }
@@ -453,6 +517,7 @@ function editPoint(point?: TaskPoint) {
         yaw: 0,
         roll: 0,
         pitch: 0,
+        ...(props.protocol === "pct" ? { heightReference: "ground" as const, heightNeedsReview: true } : {}),
         arrivalCommand: "",
         waitAfterCommandSeconds: 0,
       };
@@ -474,6 +539,10 @@ function receivePose(pose: TaskPose) {
     yaw: Number(pose.yaw.toFixed(4)),
     roll: Number((pose.roll ?? 0).toFixed(4)),
     pitch: Number((pose.pitch ?? 0).toFixed(4)),
+    ...(pose.heightReference ? {
+      heightReference: pose.heightReference,
+      heightNeedsReview: pose.heightNeedsReview ?? false,
+    } : {}),
   });
   hasPose.value = true;
   persistMapDraft();
@@ -555,6 +624,19 @@ function updatePose() {
   hasPose.value = true;
   persistMapDraft();
   props.viewer?.editTaskPose(draft.value);
+}
+/** 无地图回退点及插值点只有操作者能确认 Z 的真实参考，不能自动视为可下发目标。 */
+function confirmPctHeight() {
+  if (!draft.value || !validTaskPose(draft.value) || !draft.value.heightReference) return;
+  draft.value.heightNeedsReview = false;
+  persistMapDraft();
+  message.value = `已确认此点 Z 按${draft.value.heightReference === "ground" ? "地面" : "机体中心"}高度发送。`;
+}
+function confirmSingleHeight() {
+  if (!singleTarget.value || !validTaskPose(singleTarget.value) ||
+    singleTarget.value.heightReference !== "ground") return;
+  singleTarget.value = { ...singleTarget.value, heightNeedsReview: false };
+  message.value = "已确认单点目标的 map 地面 Z。";
 }
 function clearEditedResult() {
   if (selectedRun.value && !running.value) runner.clearResult();
@@ -794,7 +876,8 @@ function finishTouchSort(event: PointerEvent, cancelled = false) {
   }
   endPointDrag();
 }
-defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
+defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
+  notifyProtocolError: (text: string) => { message.value = text; } });
 </script>
 
 <template>
@@ -804,7 +887,9 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
       class="navigation-task-ui"
       :class="{ 'has-selection': !!task }"
     >
-      <aside class="glass-panel task-sidebar" :class="{ collapsed }">
+      <aside ref="sidebarElement" class="glass-panel task-sidebar"
+        :class="{ collapsed, 'protocol-compact': protocolNarrow,
+          'protocol-replaced': protocolNarrow && protocolExpanded }">
         <header>
           <Transition name="task-fade"
             ><strong v-if="!collapsed"
@@ -814,9 +899,12 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             ><button v-if="!collapsed" @click="openCreate">
               <Plus :size="14" />新建
             </button></Transition
+          ><button v-if="protocolNarrow && !collapsed" type="button"
+            class="task-protocol-launcher" aria-label="打开全局规划设置"
+            @click="protocolExpanded = true">{{ protocol === 'pct' ? 'PCT' : 'Nav2' }}</button
           ><button
             :aria-label="collapsed ? '展开任务列表' : '收起任务列表'"
-            @click="collapsed = !collapsed"
+            @click="collapsed = !collapsed; if (collapsed) protocolExpanded = false"
           >
             <component
               :is="collapsed ? ChevronRight : ChevronLeft"
@@ -838,7 +926,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                 @click="selectTask(item.id)"
               >
                 <MapPin :size="20" /><span
-                  ><strong>{{ item.name }}</strong
+                  ><strong>{{ item.name }} <small class="task-planner-badge">{{ item.planner === 'pct' ? 'PCT 3D' : item.planner === 'nav2' ? 'Nav2' : '旧任务' }}</small></strong
                   ><small
                     >{{ item.points.length }} 个点 ·
                     {{ taskDistance(item).toFixed(1) }} m</small
@@ -848,6 +936,12 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                 ><ChevronRight :size="15" />
               </button>
             </TransitionGroup>
+            <section v-if="singleMode && singleTarget?.heightNeedsReview && protocol === 'pct'" class="task-single-height-review">
+              <strong>单点目标高度待核对</strong>
+              <small>未从 PCT 地表查到高度，请填写 map 下真实地面 Z 后确认。</small>
+              <label>地面 Z (m)<input v-model.number="singleTarget.z" class="text-field" type="number" step="0.01" /></label>
+              <button type="button" :disabled="!validTaskPose(singleTarget)" @click="confirmSingleHeight">确认此点高度</button>
+            </section>
             <button
               class="task-files-toggle"
               :aria-expanded="filesOpen"
@@ -876,6 +970,30 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             /></div
         ></Transition>
       </aside>
+      <Transition name="task-protocol-overlay"><aside v-if="!collapsed && protocolPlacement.left && (!protocolNarrow || protocolExpanded)"
+        class="glass-panel task-protocol-float" :style="protocolPlacement"
+        :aria-label="'全局规划：' + (protocol === 'pct' ? 'PCT 3D' : 'Nav2')">
+        <button type="button" class="task-protocol-toggle" :aria-expanded="protocolExpanded"
+          @click="protocolExpanded = !protocolExpanded">
+          <strong>全局规划</strong><span>{{ protocol === 'pct' ? 'PCT 3D' : 'Nav2' }}</span>
+          <ChevronDown :size="14" :class="{ expanded: protocolExpanded }" />
+        </button>
+        <div class="task-protocol-reveal" :class="{ expanded: protocolExpanded }"
+          :inert="!protocolExpanded" :aria-hidden="!protocolExpanded">
+          <div class="task-protocol-reveal-inner"><div class="task-protocol-body" role="group" aria-label="全局规划模式">
+          <div class="task-protocol-options">
+            <button :class="{ active: protocol !== 'pct' }" :aria-pressed="protocol !== 'pct'"
+              :disabled="running" @click="emit('protocolChange', 'nav2')">Nav2</button>
+            <button :class="{ active: protocol === 'pct' }" :aria-pressed="protocol === 'pct'"
+              :disabled="running" @click="emit('protocolChange', 'pct')">PCT 3D</button>
+          </div>
+          <template v-if="protocol === 'pct'">
+            <small class="task-protocol-note">PCT 使用 map 下的目标 XYZ；地面与选层由导航端判断。{{ pctHeightSource || '机高参数未读取。' }}</small>
+            <small v-if="!pctMapLoaded" class="task-protocol-note">未加载 PCT pickle。可继续打点并在点位编辑中填写 Z；建议到平台设置 → 离线地图加载层析缓存。</small>
+          </template>
+          </div></div>
+        </div>
+      </aside></Transition>
       <Transition name="task-fade"
         ><form
           v-if="creating"
@@ -1015,6 +1133,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
       <Transition name="task-fade"
         ><aside
           v-if="task"
+          ref="detailsPanel"
           class="glass-panel task-details"
           :class="{ 'is-editing': draft || choosingPoint || mapAdding }"
           aria-label="任务详情"
@@ -1047,7 +1166,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             <Transition name="task-fade"
               ><dl v-if="!draft" class="task-metadata">
                 <dt>任务类型</dt>
-                <dd>{{ task.kind || "自定义任务" }}</dd>
+                <dd>{{ task.kind || "自定义任务" }} · {{ task.planner === 'pct' ? 'PCT 3D' : task.planner === 'nav2' ? 'Nav2' : '旧任务（未标记）' }}</dd>
                 <dt>创建时间</dt>
                 <dd>{{ new Date(task.createdAt).toLocaleString() }}</dd>
                 <dt>坐标系</dt>
@@ -1204,7 +1323,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             </section></Transition
           >
           <Transition name="task-fade"
-            ><section v-if="draft" class="task-editor">
+            ><section v-if="draft" ref="editorSection" class="task-editor">
               <div class="task-editor-heading">
                 <h3>
                   {{
@@ -1265,6 +1384,23 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
                     step="0.01"
                     @change="updatePose"
                 /></label>
+              </div>
+              <div v-if="protocol === 'pct'" class="task-point-action" aria-label="PCT 高度参考">
+                <h4>目标高度参考</h4>
+                <div class="task-action-preset">
+                  <span>Z 对应</span>
+                  <PlatformSelect
+                    :model-value="draft.heightReference || ''"
+                    :options="[{ value: 'ground', label: 'map 地面高度' }, { value: 'body', label: 'map 机体中心高度' }]"
+                    label="PCT 目标高度参考"
+                    @update:model-value="draft.heightReference = $event as 'ground' | 'body'; draft.heightNeedsReview = true; persistMapDraft()"
+                  />
+                </div>
+                <p>地图查格点使用地面 Z，机器狗 body 位姿点使用机体中心 Z；导航端只对地面目标加一次机高。</p>
+                <div v-if="draft.heightNeedsReview" class="task-actions">
+                  <small>此点未取得可靠地面高度或由路线插值生成；请核对 Z 和参考后确认。</small>
+                  <button type="button" :disabled="!draft.heightReference || !validTaskPose(draft)" @click="confirmPctHeight">确认此点高度</button>
+                </div>
               </div>
               <section class="task-point-action" aria-label="到点后动作">
                 <h4>到点后动作</h4>
@@ -1367,7 +1503,9 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
             mapAdding ||
             (!singleMode && !compatible) ||
             running ||
-            (navigationStatus && !navigationStatus.ready)
+            (navigationStatus && !navigationStatus.ready) ||
+            (protocol === 'pct' && frame !== 'map') ||
+            (!!task?.planner && task.planner !== protocol)
           "
           @click="command('start')"
         >
@@ -1385,7 +1523,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
           <Play :size="14" />继续
         </button>
         <button
-          :disabled="!['running', 'waiting', 'blocked', 'unknown'].includes(execution.status) && (!canRecover || navigationStatus?.retainedPaused)"
+          :disabled="!['running', 'waiting', 'awaiting_ready', 'blocked', 'unknown'].includes(execution.status) && (!canRecover || navigationStatus?.retainedPaused)"
           @click="command('pause')"
         >
           <Pause :size="14" />暂停
@@ -1498,6 +1636,9 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
   padding-top: 10px;
   border-top: 1px solid var(--panel-line);
 }
+.task-single-height-review { display: grid; gap: 8px; padding: 10px; border: 1px solid var(--panel-line); border-radius: 12px; }
+.task-single-height-review small { color: var(--panel-muted); font-size: 10px; line-height: 1.5; }
+.task-single-height-review label { display: grid; gap: 4px; font-size: 11px; }
 .task-source-active {
   display: flex;
   flex-direction: column;
@@ -1629,6 +1770,81 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint });
   gap: 10px;
   padding: 12px;
 }
+.task-sidebar.protocol-replaced { visibility: hidden; pointer-events: none; }
+.task-sidebar.protocol-compact header { flex-wrap: wrap; }
+.task-sidebar.protocol-compact header strong { white-space: nowrap; min-width: 62px; }
+.task-protocol-launcher {
+  order: 4;
+  flex-basis: 100%;
+  padding: 5px 7px;
+  min-height: 28px;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.task-protocol-float {
+  position: fixed;
+  z-index: 14;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 4px;
+  border-radius: 14px;
+  box-shadow: 0 10px 30px rgba(54, 49, 39, .12);
+}
+.task-protocol-overlay-enter-active,
+.task-protocol-overlay-leave-active {
+  transition: opacity 220ms ease, transform 260ms cubic-bezier(.2, .8, .2, 1);
+  transform-origin: top left;
+}
+.task-protocol-overlay-enter-from,
+.task-protocol-overlay-leave-to { opacity: 0; transform: scale(.94); }
+.task-protocol-reveal {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transform: translateY(-5px) scale(.98);
+  transform-origin: top center;
+  pointer-events: none;
+  transition: grid-template-rows 280ms cubic-bezier(.2, .8, .2, 1),
+    opacity 180ms ease, transform 280ms cubic-bezier(.2, .8, .2, 1);
+}
+.task-protocol-reveal.expanded {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  transform: none;
+  pointer-events: auto;
+}
+.task-protocol-reveal-inner { min-height: 0; overflow: hidden; }
+@media (prefers-reduced-motion: reduce) {
+  .task-protocol-overlay-enter-active,
+  .task-protocol-overlay-leave-active,
+  .task-protocol-reveal,
+  .task-protocol-toggle svg { transition-duration: 0ms; }
+}
+.task-protocol-toggle {
+  display: flex;
+  justify-content: space-between;
+  width: 100%;
+  min-height: 34px;
+  padding: 5px 7px;
+  border: 0;
+  background: transparent;
+  font-size: 11px;
+  text-align: left;
+}
+.task-protocol-toggle strong { white-space: nowrap; }
+.task-protocol-toggle span { color: #78786e; font-size: 10px; }
+.task-protocol-toggle svg { flex-shrink: 0; transition: transform 180ms ease; }
+.task-protocol-toggle svg.expanded { transform: rotate(180deg); }
+.task-protocol-body { display: grid; gap: 8px; padding: 5px 6px 8px; }
+.task-protocol-options { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 11px; background: rgba(115,112,99,.1); }
+.task-protocol-options button { border: 0; border-radius: 9px; min-height: 30px; background: transparent; color: #57574f; }
+.task-protocol-options button.active { background: rgba(255,255,255,.78); color: #343c34; box-shadow: 0 2px 8px rgba(64,58,43,.08); }
+.task-protocol-options button:disabled { opacity: .55; cursor: not-allowed; }
+.task-protocol-note { color: #777870; font-size: 10px; line-height: 1.45; }
+.task-planner-badge { display: inline-flex; vertical-align: middle; margin-left: 5px; padding: 2px 5px; border-radius: 6px; background: rgba(117,139,113,.12); color: #667b64; font-size: 9px; font-weight: 500; white-space: nowrap; }
 .task-actions {
   display: flex;
   gap: 6px;
@@ -1726,6 +1942,11 @@ button:disabled {
   .task-execution {
     z-index: 15;
     bottom: 145px;
+  }
+}
+@media (min-width: 500px) and (max-width: 650px) {
+  .task-sidebar:not(.collapsed) {
+    width: clamp(210px, calc(100vw - 250px), 285px);
   }
 }
 /* 配置弹窗和详情区独立约束尺寸，避免影响左侧列表及底部控制带。 */

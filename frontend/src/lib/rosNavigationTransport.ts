@@ -8,6 +8,9 @@ import type {
   GoalRequest,
   NavigationTransport,
 } from "./navigationRunner";
+import { parsePctNavigationStatus, pctCanDispatch, pctReached, type PctNavigationStatus } from "./pctNavigationStatus";
+
+export type NavigationProtocol = "nav2" | "pct";
 
 export const NAVIGATION_TOPICS = {
   request: "/nav2_goal_request",
@@ -15,6 +18,17 @@ export const NAVIGATION_TOPICS = {
   context: "/nav2_goal_context",
   localization: "/nav_ndt_status",
 } as const;
+export const PCT_NAVIGATION_TOPICS = {
+  request: "/nav_goal_request",
+  control: "/nav_goal_control",
+  status: "/nav_status",
+  localization: "/nav_ndt_status",
+} as const;
+const pctStageLabels: Record<number, string> = {
+  1: "就绪", 2: "全局规划中", 3: "导航中", 4: "恢复中", 5: "受阻",
+  6: "已到点", 7: "导航失败", 8: "已取消", 9: "定位丢失",
+  13: "控制超时", 14: "人工暂停", 16: "定位自动暂停", 17: "障碍自动暂停",
+};
 export const NAVIGATION_TIMEOUTS = {
   freshnessMs: 3000,
   acknowledgementMs: 8000,
@@ -54,6 +68,7 @@ interface GoalContext {
   request_sent: boolean;
   paused_by_user: boolean;
   paused_by_localization: boolean;
+  paused_by_obstacle?: boolean;
   scan_state?: string;
 }
 export interface NavigationConnectionState {
@@ -81,6 +96,9 @@ export class RosNavigationTransport implements NavigationTransport {
   private source = "";
   private active: (GoalRequest & { source: string }) | null = null;
   private context: GoalContext | null = null;
+  private pctStatus: PctNavigationStatus | null = null;
+  private protocol: NavigationProtocol = "nav2";
+  private availability = new Set<() => void>();
   private contextAt = 0;
   private localization: number | null = null;
   private localizationAt = 0;
@@ -114,6 +132,19 @@ export class RosNavigationTransport implements NavigationTransport {
   get unavailableReason() {
     return this.snapshot().message;
   }
+  get deferUntilReady() { return this.protocol === "pct"; }
+  get sessionKey() { return `${this.source}:${this.protocol}`; }
+  subscribeAvailability(listener: () => void) {
+    this.availability.add(listener);
+    return () => this.availability.delete(listener);
+  }
+  /** 模式切换复用同一个共享连接；运行中的目标不得跨协议接管。 */
+  setProtocol(protocol: NavigationProtocol) {
+    if (protocol === this.protocol) return;
+    if (this.active || this.pending || this.machineCancel) throw new Error("当前导航目标尚未结束，不能切换协议。");
+    this.protocol = protocol;
+    this.bind(this.adapter, this.source);
+  }
   /** 连接切换清空旧时效；运行中请求仍绑定原连接，不能在另一台机器人上恢复或取消。 */
   bind(adapter: RosLiveAdapter | null, source: string) {
     this.unsubscribers.splice(0).forEach((stop) => stop());
@@ -124,9 +155,9 @@ export class RosNavigationTransport implements NavigationTransport {
     if (adapter) {
       this.unsubscribers.push(
         adapter.subscribe(
-          NAVIGATION_TOPICS.context,
+          this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.status : NAVIGATION_TOPICS.context,
           "std_msgs/msg/String",
-          (message) => this.receiveContext(message),
+          (message) => this.protocol === "pct" ? this.receivePctStatus(message) : this.receiveContext(message),
         ),
       );
       this.unsubscribers.push(
@@ -155,6 +186,7 @@ export class RosNavigationTransport implements NavigationTransport {
     this.machineCancel?.finish({ ok: false, uncertain: true, message: "ROS 连接已切换或断开，取消结果未知。" });
     this.connectionEpoch++;
     this.context = null;
+    this.pctStatus = null;
     this.contextAt = 0;
     this.localization = null;
     this.localizationAt = 0;
@@ -162,6 +194,7 @@ export class RosNavigationTransport implements NavigationTransport {
     this.protocolError = "";
   }
   snapshot(): NavigationConnectionState {
+    if (this.protocol === "pct") return this.pctSnapshot();
     const connected = !!this.adapter?.getConnectionSnapshot().connected;
     const contextFresh =
       connected &&
@@ -245,6 +278,45 @@ export class RosNavigationTransport implements NavigationTransport {
       message,
     };
   }
+  private pctSnapshot(): NavigationConnectionState {
+    const connected = !!this.adapter?.getConnectionSnapshot().connected;
+    const contextFresh = connected && !!this.pctStatus && this.now() - this.contextAt <= this.timeouts.freshnessMs;
+    const localizationFresh = connected && this.localization !== null && this.now() - this.localizationAt <= this.timeouts.freshnessMs;
+    const localized = localizationFresh && [1, 2].includes(this.localization ?? -1);
+    const status = this.pctStatus;
+    const goal = status?.goal_context;
+    const owned = !this.ownership || (this.active ? this.ownership.owns(this.source) : this.ownership.available(this.source));
+    const ready = !!(owned && contextFresh && localized && status && pctCanDispatch(status) && !this.active && !this.pending);
+    const message = !connected ? "请连接 ROS，任务未下发。" : !owned ? "导航控制权被其他页面占用。" :
+      this.active && this.active.source !== this.source ? "连接目标已改变，请切回原导航连接。" :
+      !contextFresh ? this.protocolError || "PCT 导航状态未收到或已超时，队列等待。" :
+      !localizationFresh ? "定位状态未收到或已超时，队列等待。" :
+      !localized ? "定位不可用，队列等待。" :
+      !status?.nav_ready ? "PCT 导航端尚未就绪，队列等待。" :
+      !status || !pctCanDispatch(status) ? "导航端仍有活动、暂停或恢复中的目标。" : "PCT 导航就绪";
+    return { connected, connectionTarget: this.source, ready, contextFresh, localizationFresh,
+      localization: localizationFresh ? this.localization : null,
+      stage: contextFresh && status ? pctStageLabels[status.code] || `未知状态 ${status.code}` : "状态未知",
+      scanState: contextFresh && status ? status.state : "—",
+      requestId: contextFresh ? goal?.request_planid || "" : "",
+      recoverableGoal: false, retainedPaused: !!(contextFresh && goal?.paused_by_user), message };
+  }
+  private receivePctStatus(message: unknown) {
+    try {
+      this.pctStatus = parsePctNavigationStatus(message);
+      this.context = this.pctStatus.goal_context;
+      this.contextAt = this.now();
+      this.contextSequence++;
+      this.protocolError = "";
+      this.processMachineCancelContext();
+      this.processPctStatus();
+    } catch (error) {
+      this.pctStatus = null;
+      this.context = null;
+      this.protocolError = `PCT 导航状态格式异常：${(error as Error).message}`;
+    }
+    this.refresh();
+  }
   private receiveContext(message: unknown) {
     try {
       const raw = JSON.parse((message as { data: string }).data);
@@ -288,6 +360,8 @@ export class RosNavigationTransport implements NavigationTransport {
     this.ownership?.refresh();
     const state = this.snapshot();
     this.changed(state);
+    this.availability.forEach(listener => listener());
+    if (this.protocol === "pct") { this.refreshPct(state); return; }
     this.processRecoveryContext();
     if (!this.active) return;
     if (
@@ -316,6 +390,72 @@ export class RosNavigationTransport implements NavigationTransport {
     }
     this.processContext();
   }
+  private refreshPct(state: NavigationConnectionState) {
+    if (!this.active) return;
+    if ((this.ownership && !this.ownership.owns(this.source)) || this.active.source !== this.source ||
+      !state.connected || !state.contextFresh) {
+      this.publishProgress("unknown", state.message);
+      return;
+    }
+    if (this.pctStatus?.goal_context.request_planid !== this.active.goalId) {
+      if (this.pending?.kind !== "send") this.publishProgress("unknown", "PCT 目标编号已改变，停止队列推进。");
+      return;
+    }
+    this.processPctStatus();
+  }
+  /** PCT 的完成、失败和暂停均以同一份 /nav_status 为准。 */
+  private processPctStatus() {
+    const status = this.pctStatus, request = this.active;
+    if (!status || !request || request.source !== this.source ||
+      !this.adapter?.getConnectionSnapshot().connected ||
+      (this.ownership && !this.ownership.owns(this.source))) return;
+    const goal = status.goal_context;
+    if (goal.request_planid !== request.goalId) {
+      if (this.pending?.kind === "cancel" && goal.request_planid === "" && status.code === 8 &&
+        goal.last_result === "canceled" && !goal.goal_active && !goal.request_sent) {
+        this.pending.finish({ ok: true, message: "导航端已确认取消。" });
+        this.finish("cancelled", "导航端已取消当前目标。");
+      }
+      return;
+    }
+    if (this.pending?.kind === "send") this.pending.finish({ ok: true, message: "PCT 导航端已缓存目标。" });
+    if (status.code === 8 && goal.last_result === "canceled" && !goal.goal_active && !goal.request_sent) {
+      this.finish("cancelled", "PCT 导航端已取消。");
+      return;
+    }
+    if (status.code === 14 && goal.paused_by_user) {
+      if (this.pending?.kind === "pause") this.pending.finish({ ok: true, message: "导航端已确认暂停。" });
+      this.publishProgress("paused", "PCT 导航端已人工暂停。");
+      return;
+    }
+    if (goal.paused_by_user) {
+      this.publishProgress("paused", "PCT 目标保持人工暂停，等待状态确认。");
+      return;
+    }
+    if (this.pending?.kind === "resume" && !goal.paused_by_user && !goal.paused_by_localization)
+      this.pending.finish({ ok: true, message: "导航端已确认继续。" });
+    if (pctReached(status, request.goalId)) {
+      this.finish("succeeded", "PCT 导航端已确认到点（不保证最终朝向）。");
+      return;
+    }
+    if (status.code === 7) {
+      this.finish("failed", "PCT 导航端报告目标失败。");
+      return;
+    }
+    if ([5, 9, 13, 16, 17].includes(status.code) || goal.paused_by_localization || goal.paused_by_obstacle) {
+      this.publishProgress("blocked", pctStageLabels[status.code] || "导航端自动暂停，等待恢复。");
+      return;
+    }
+    if (![2, 3, 4].includes(status.code)) {
+      this.publishProgress("unknown", `PCT 状态 ${status.code}/${status.state} 尚不能判定当前目标结果。`);
+      return;
+    }
+    if (!this.snapshot().localizationFresh || ![1, 2].includes(this.localization ?? -1)) {
+      this.publishProgress("blocked", "定位状态未就绪，等待恢复。");
+      return;
+    }
+    this.publishProgress("running", pctStageLabels[status.code] || `PCT 阶段：${status.state}`);
+  }
   /** 机器级取消不依赖前端任务编号，只接受发送后、同一连接上的明确取消终态。 */
   private processMachineCancelContext() {
     const pending = this.machineCancel;
@@ -324,7 +464,7 @@ export class RosNavigationTransport implements NavigationTransport {
       pending.epoch !== this.connectionEpoch || this.contextSequence <= pending.afterSequence ||
       !this.adapter?.getConnectionSnapshot().connected)
       return;
-    if (context.last_result === "canceled" && !context.goal_active && !context.request_sent &&
+    if (context.last_result === "canceled" && (this.protocol !== "pct" || this.pctStatus?.code === 8) && !context.goal_active && !context.request_sent &&
       !context.paused_by_user && !context.paused_by_localization) {
       pending.finish({ ok: true, message: "当前机器导航端已确认取消。" });
       if (this.active?.source === pending.source)
@@ -509,15 +649,23 @@ export class RosNavigationTransport implements NavigationTransport {
     });
   }
   async sendGoal(request: GoalRequest): Promise<CommandResult> {
+    if (this.protocol === "pct" && (request.frame !== "map" || !request.goalId ||
+      [request.point.x, request.point.y, request.point.z, request.point.yaw].some(value => !Number.isFinite(value))))
+      return { ok: false, message: "PCT 目标必须使用 map 坐标系和有限的 XYZ/yaw 数值。" };
+    if (this.protocol === "pct" && (request.point.heightNeedsReview ||
+      !["ground", "body"].includes(request.point.heightReference ?? "")))
+      return { ok: false, message: "PCT 点位高度来源未核对；请确认地面或机体高度后再下发。" };
     if (!this.available || !this.adapter)
-      return Promise.resolve({ ok: false, message: this.unavailableReason });
+      return Promise.resolve({ ok: false, retryWhenReady: this.protocol === "pct" && !!this.adapter,
+        message: this.unavailableReason });
     const source = this.source;
     if (this.ownership && !(await this.ownership.acquire(this.source)))
       return { ok: false, message: "未取得导航控制权，目标未发送。" };
     if (source !== this.source)
       return { ok: false, message: "连接目标已改变，目标未发送。" };
     if (!this.available || !this.adapter)
-      return { ok: false, message: this.unavailableReason };
+      return { ok: false, retryWhenReady: this.protocol === "pct" && !!this.adapter,
+        message: this.unavailableReason };
     this.active = { ...request, source: this.source };
     const data = JSON.stringify({
       request_planid: request.goalId,
@@ -526,6 +674,7 @@ export class RosNavigationTransport implements NavigationTransport {
         x: request.point.x,
         y: request.point.y,
         z: request.point.z,
+        ...(this.protocol === "pct" ? { height_reference: request.point.heightReference } : {}),
         yaw: request.point.yaw,
       },
       context: {
@@ -536,7 +685,7 @@ export class RosNavigationTransport implements NavigationTransport {
       },
     });
     return this.awaitAcknowledgement("send", () =>
-      this.adapter!.publish(NAVIGATION_TOPICS.request, "std_msgs/msg/String", {
+      this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.request : NAVIGATION_TOPICS.request, "std_msgs/msg/String", {
         data,
       }),
     );
@@ -566,6 +715,7 @@ export class RosNavigationTransport implements NavigationTransport {
       (!health.localizationFresh ||
         ![1, 2].includes(health.localization ?? -1) ||
         this.context.paused_by_localization ||
+        (this.protocol === "pct" && this.context.paused_by_obstacle) ||
         !this.context.paused_by_user)
     )
       return Promise.resolve({
@@ -573,7 +723,7 @@ export class RosNavigationTransport implements NavigationTransport {
         message: "定位未恢复或目标不是人工暂停，不能继续。",
       });
     return this.awaitAcknowledgement(command, () =>
-      this.adapter!.publish(NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+      this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.control : NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
         data: JSON.stringify({ command }),
       }),
     );
@@ -598,7 +748,7 @@ export class RosNavigationTransport implements NavigationTransport {
     this.recovery = { goalId, command, connectionEpoch: this.connectionEpoch };
     try {
       return await this.awaitAcknowledgement(command, () =>
-        this.adapter!.publish(NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+        this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.control : NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
           data: JSON.stringify({ command }),
         }),
       );
@@ -636,7 +786,7 @@ export class RosNavigationTransport implements NavigationTransport {
       };
       this.machineCancel = pending;
       try {
-        this.adapter!.publish(NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+        this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.control : NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
           data: JSON.stringify({ command: "cancel" }),
         });
       } catch (error) {
@@ -668,5 +818,6 @@ export class RosNavigationTransport implements NavigationTransport {
     this.unsubscribers.splice(0).forEach((stop) => stop());
     this.feedback.clear();
     this.progress.clear();
+    this.availability.clear();
   }
 }

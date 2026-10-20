@@ -1,4 +1,4 @@
-// 功能说明：大 PCD 由本机后端保管，浏览器只接收有限点数的二进制预览。
+// 功能说明：大 PCD 由本机后端保管，浏览器接收当前视锥内的完整点或过载告警。
 import type { FilterSpec } from "./model";
 
 export interface OfflineDisplayQuery {
@@ -6,20 +6,25 @@ export interface OfflineDisplayQuery {
   camera: [number, number, number];
   radius: number;
   nearShare: number;
+  matrix?: number[];
 }
 export interface OfflineSample {
   sessionId: string;
   points: Float32Array;
   totalPoints: number;
+  repairPoints?: Float32Array;
+  repair?: { added: number; support: number; inlier_ratio: number; rmse: number };
   bounds: [number, number, number, number, number, number];
   preview: boolean;
   undo: number;
   redo: number;
+  visibleCount?: number;
+  overBudget?: boolean;
 }
 
 const endpoint = "/api/mapping/offline";
 
-/** 服务只返回视图样本；原始文件与编辑历史由同一会话保留在后端。 */
+/** 服务只返回视图数据；原始文件与编辑历史由同一会话保留在后端。 */
 async function readSample(response: Response): Promise<OfflineSample> {
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
@@ -32,14 +37,17 @@ async function readSample(response: Response): Promise<OfflineSample> {
   const buffer = await response.arrayBuffer();
   if (buffer.byteLength % 12) throw Error("预览点云长度无效");
   return {
-    sessionId, points: new Float32Array(buffer), totalPoints: meta.point_count,
+    sessionId, points: new Float32Array(buffer, 0, buffer.byteLength / 4 - (meta.added_preview_count || 0) * 3),
+    repairPoints: new Float32Array(buffer, buffer.byteLength - (meta.added_preview_count || 0) * 12),
+    repair: meta.repair, totalPoints: meta.point_count,
     bounds: meta.bounds, preview: !!meta.preview, undo: meta.undo || 0, redo: meta.redo || 0,
+    visibleCount: meta.visible_count, overBudget: !!meta.over_budget,
   };
 }
 
-export async function importOfflinePcd(file: File, signal: AbortSignal) {
+export async function importOfflinePcd(file: File, signal: AbortSignal, display: OfflineDisplayQuery) {
   return readSample(await fetch(`${endpoint}/import`, {
-    method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file, signal,
+    method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Mapping-View": JSON.stringify(display) }, body: file, signal,
   }));
 }
 export async function startLiveArchive(url: string, topic: string, frame: string, cloudMode: "scan" | "map"): Promise<string> {

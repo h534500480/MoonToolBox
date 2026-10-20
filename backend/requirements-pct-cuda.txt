@@ -1,0 +1,5 @@
+# 功能说明：源码后端可选的 PCT CUDA 层析依赖；按执行机 CUDA 驱动选择对应 CuPy wheel。
+# 此文件适用于已确认支持 CUDA 13 的 Windows x64 开发环境。
+# 先安装 backend/requirements.txt；这里仅列出额外的 GPU 功能依赖。
+-r requirements-pct-cpu.txt
+cupy-cuda13x[ctk]==14.2.0

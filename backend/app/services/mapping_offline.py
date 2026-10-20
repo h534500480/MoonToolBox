@@ -1,4 +1,4 @@
-"""功能说明：隔离离线大点云的临时会话，调用 C++ 流式处理原始 PCD 与有限点数预览。"""
+"""功能说明：隔离离线大点云会话，调用 C++ 流式处理原始 PCD 与视锥预览。"""
 import atexit
 import base64
 import json
@@ -29,6 +29,7 @@ class OfflineSession:
         self.root = Path(directory.name)
         self.current = self.root / "original.pcd"
         self.preview = None
+        self.repair = None
         self.undo = []
         self.redo = []
         self.sequence = 0
@@ -228,16 +229,59 @@ def _finite_vector(value, size, label):
     return value
 
 
+def _remove_stage(path):
+    """删除丢弃阶段及其补点预览侧文件，避免多轮修补积累无用副本。"""
+    path.unlink(missing_ok=True)
+    Path(str(path) + ".added.bin").unlink(missing_ok=True)
+
+
+def _merge_xyz_stages(hidden, processed, destination, hidden_count, processed_count):
+    """合并两份 CLI 标准 XYZ PCD：隐藏点保持原值，处理结果只替换可见点。"""
+    with destination.open("wb") as target:
+        target.write(_pcd_header(hidden_count + processed_count))
+        for source in (hidden, processed):
+            with source.open("rb") as stream:
+                for _ in range(64):
+                    line = stream.readline()
+                    if not line:
+                        raise RuntimeError("点云处理阶段缺少 PCD 数据段")
+                    if line.strip() == b"DATA binary":
+                        break
+                else:
+                    raise RuntimeError("点云处理阶段 PCD 头部过长")
+                shutil.copyfileobj(stream, target, 1024 * 1024)
+
+
 def _csv(values):
     return ",".join(str(value) for value in values)
 
 
 def _sample(session, settings):
     budget = settings.get("budget", 60000)
+    matrix = settings.get("matrix")
+    if matrix is not None:
+        matrix = _finite_vector(matrix, 16, "视图投影矩阵")
+        if not any(abs(value) > 1e-12 for value in matrix):
+            raise RuntimeError("视图投影矩阵无效")
+        if type(budget) is not int or not 1000 <= budget <= 5000000:
+            raise RuntimeError("可见点数保护上限无效")
+        sample_path = session.root / "sample.bin"
+        source = session.preview or session.current
+        try:
+            info = _run(["--mode", "view", "--input", source, "--output", sample_path,
+                         "--budget", budget, "--matrix", _csv(matrix)])
+            data = sample_path.read_bytes()
+        finally:
+            sample_path.unlink(missing_ok=True)
+        overlay = Path(str(session.preview) + ".added.bin") if session.preview and session.repair and not info["over_budget"] else None
+        added = overlay.read_bytes() if overlay and overlay.is_file() else b""
+        return data + added, {**info, "repair": session.repair if session.preview else None,
+                              "added_preview_count": len(added) // 12, "preview": session.preview is not None,
+                              "undo": len(session.undo), "redo": len(session.redo)}
     radius = settings.get("radius", 0)
     share = settings.get("nearShare", .75)
     camera = _finite_vector(settings.get("camera", [0, 0, 0]), 3, "相机")
-    if not isinstance(budget, int) or not 1000 <= budget <= 300000 or not isinstance(radius, (int, float)) or not math.isfinite(radius) or not 0 <= radius <= 100000 or not isinstance(share, (int, float)) or not math.isfinite(share) or not 0 <= share <= 1:
+    if not isinstance(budget, int) or not 1000 <= budget <= 1000000 or not isinstance(radius, (int, float)) or not math.isfinite(radius) or not 0 <= radius <= 100000 or not isinstance(share, (int, float)) or not math.isfinite(share) or not 0 <= share <= 1:
         raise RuntimeError("显示预算或相机邻域参数无效")
     sample_path = session.root / "sample.bin"
     source = session.preview or session.current
@@ -245,7 +289,9 @@ def _sample(session, settings):
                  "--budget", budget, "--camera", _csv(camera), "--radius", radius, "--near-share", share])
     data = sample_path.read_bytes()
     sample_path.unlink(missing_ok=True)
-    return data, {**info, "preview": session.preview is not None, "undo": len(session.undo), "redo": len(session.redo)}
+    overlay = Path(str(session.preview) + ".added.bin") if session.preview and session.repair else None
+    added = overlay.read_bytes() if overlay and overlay.is_file() else b""
+    return data + added, {**info, "repair": session.repair if session.preview else None, "added_preview_count": len(added) // 12, "preview": session.preview is not None, "undo": len(session.undo), "redo": len(session.redo)}
 
 
 def sample_session(session_id, settings):
@@ -258,11 +304,14 @@ def preview_session(session_id, spec, settings):
     session = get_session(session_id)
     with session.lock:
         kind = spec.get("kind")
-        if kind not in {"box", "screenPolygon", "voxel", "sor", "radius"}:
+        if kind not in {"box", "screenPolygon", "voxel", "sor", "radius", "surfaceRepair"}:
             raise RuntimeError("不支持的点云处理方式")
         args = ["--mode", "filter", "--input", session.current, "--output", session.next_path(), "--filter", kind]
         output = Path(args[args.index("--output") + 1])
-        if kind == "box":
+        if kind == "surfaceRepair":
+            from app.services.surface_repair import repair_arguments
+            args = ["--mode", "repair", "--input", session.current, "--output", output, *repair_arguments(spec)]
+        elif kind == "box":
             low = _finite_vector(spec.get("min"), 3, "下界")
             high = _finite_vector(spec.get("max"), 3, "上界")
             args.extend(["--min", _csv(low), "--max", _csv(high), "--inside", "1" if spec.get("inside") is True else "0"])
@@ -289,17 +338,58 @@ def preview_session(session_id, spec, settings):
             if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or not low <= value <= high:
                 raise RuntimeError(f"{name}参数无效")
             args.extend([f"--{name}", value])
+        selection = spec.get("selection")
+        selected_stage = None
+        hidden_stage = None
+        processed_stage = None
+        if selection is not None:
+            if not isinstance(selection, dict):
+                raise RuntimeError("可见点云裁剪范围无效")
+            low = _finite_vector(selection.get("min"), 3, "可见范围下界")
+            high = _finite_vector(selection.get("max"), 3, "可见范围上界")
+            if any(a > b for a, b in zip(low, high)):
+                raise RuntimeError("可见点云裁剪下界不能大于上界")
+            selected_stage = session.next_path()
+            try:
+                _run(["--mode", "filter", "--input", session.current, "--output", selected_stage,
+                      "--filter", "box", "--min", _csv(low), "--max", _csv(high), "--inside", "1"])
+            except Exception:
+                selected_stage.unlink(missing_ok=True)
+                raise
+            args[args.index("--input") + 1] = selected_stage
         previous = session.preview
+        previous_repair = session.repair
         try:
-            _run(args)
+            result_info = _run(args)
+            if selected_stage:
+                processed_stage = output
+                hidden_stage = session.next_path()
+                hidden_info = _run(["--mode", "filter", "--input", session.current, "--output", hidden_stage,
+                                    "--filter", "box", "--min", _csv(low), "--max", _csv(high), "--inside", "0"])
+                output = session.next_path()
+                _merge_xyz_stages(hidden_stage, processed_stage, output,
+                                  hidden_info["point_count"], result_info["point_count"])
+                overlay = Path(str(processed_stage) + ".added.bin")
+                if overlay.is_file():
+                    overlay.replace(Path(str(output) + ".added.bin"))
+            session.repair = result_info.get("repair") if kind == "surfaceRepair" else None
             session.preview = output
             result = _sample(session, settings)
-            if previous: previous.unlink(missing_ok=True)
+            if previous: _remove_stage(previous)
             return result
         except Exception:
             session.preview = previous
-            output.unlink(missing_ok=True)
+            session.repair = previous_repair
+            Path(str(output) + ".added.bin").unlink(missing_ok=True)
+            _remove_stage(output)
             raise
+        finally:
+            if selected_stage:
+                selected_stage.unlink(missing_ok=True)
+            if hidden_stage:
+                hidden_stage.unlink(missing_ok=True)
+            if processed_stage:
+                _remove_stage(processed_stage)
 
 
 def edit_session(session_id, action, settings):
@@ -310,24 +400,25 @@ def edit_session(session_id, action, settings):
                 raise RuntimeError("没有待应用的预览")
             session.undo.append(session.current)
             session.current = session.preview
+            Path(str(session.current) + ".added.bin").unlink(missing_ok=True)
             session.preview = None
-            for path in session.redo: path.unlink(missing_ok=True)
+            for path in session.redo: _remove_stage(path)
             session.redo.clear()
             while len(session.undo) > MAX_HISTORY:
                 old = session.undo.pop(0)
-                if old.name != "original.pcd": old.unlink(missing_ok=True)
+                if old.name != "original.pcd": _remove_stage(old)
         elif action == "discard":
-            if session.preview: session.preview.unlink(missing_ok=True)
+            if session.preview: _remove_stage(session.preview)
             session.preview = None
         elif action == "undo" and session.undo:
             session.redo.append(session.current)
             session.current = session.undo.pop()
-            if session.preview: session.preview.unlink(missing_ok=True)
+            if session.preview: _remove_stage(session.preview)
             session.preview = None
         elif action == "redo" and session.redo:
             session.undo.append(session.current)
             session.current = session.redo.pop()
-            if session.preview: session.preview.unlink(missing_ok=True)
+            if session.preview: _remove_stage(session.preview)
             session.preview = None
         elif action not in {"undo", "redo"}:
             raise RuntimeError("未知编辑操作")

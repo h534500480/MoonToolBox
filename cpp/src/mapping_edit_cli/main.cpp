@@ -1,4 +1,4 @@
-// 功能说明：流式处理离线 PCD 原始点，并按相机邻域输出有限预算的三维预览。
+// 功能说明：流式处理离线 PCD 原始点，按相机视锥输出完整可见点或受限预览。
 #include "ros_tool_suite/mapping/pcd_reader.hpp"
 #include "neighborhood.hpp"
 
@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -44,7 +45,9 @@ struct Bounds {
     }
 };
 struct Args {
-    std::string mode, input, output, filter;
+    std::string mode, input, output, filter, repair_kind, repair_boundary, repair_corners, repair_exclusions, repair_samples;
+    double repair_spacing = .03, repair_tolerance = .025, repair_radius = .3;
+    std::array<double, 2> repair_z{-1, 1};
     std::size_t budget = 60000;
     std::size_t neighbors = 0;
     double radius = 0, near_share = 0.75, leaf = 0, sigma = 0;
@@ -87,6 +90,15 @@ Args parse(int argc, char** argv) {
         else if (flag == "--neighbors") args.neighbors = static_cast<std::size_t>(std::stoull(value));
         else if (flag == "--sigma") args.sigma = fixed<1>(value)[0];
         else if (flag == "--near-share") args.near_share = fixed<1>(value)[0];
+        else if (flag == "--repair-kind") args.repair_kind = value;
+        else if (flag == "--repair-boundary") args.repair_boundary = value;
+        else if (flag == "--repair-corners") args.repair_corners = value;
+        else if (flag == "--repair-exclusions") args.repair_exclusions = value;
+        else if (flag == "--repair-samples") args.repair_samples = value;
+        else if (flag == "--repair-radius") args.repair_radius = fixed<1>(value)[0];
+        else if (flag == "--repair-spacing") args.repair_spacing = fixed<1>(value)[0];
+        else if (flag == "--repair-tolerance") args.repair_tolerance = fixed<1>(value)[0];
+        else if (flag == "--repair-z") args.repair_z = fixed<2>(value);
         else if (flag == "--filter") args.filter = value;
         else if (flag == "--min") args.min = fixed<3>(value);
         else if (flag == "--max") args.max = fixed<3>(value);
@@ -98,8 +110,9 @@ Args parse(int argc, char** argv) {
             while (std::getline(stream, vertex, ';')) args.polygon.push_back(fixed<2>(vertex));
         } else throw std::runtime_error("unknown argument: " + flag);
     }
-    if (args.input.empty() || args.output.empty() || (args.mode != "sample" && args.mode != "filter")) throw std::runtime_error("invalid mode or path");
-    if (args.mode == "sample" && (args.budget < 1000 || args.budget > 300000 || args.radius < 0 || args.near_share < 0 || args.near_share > 1)) throw std::runtime_error("invalid sample budget");
+    if (args.input.empty() || args.output.empty() || (args.mode != "sample" && args.mode != "view" && args.mode != "filter" && args.mode != "repair")) throw std::runtime_error("invalid mode or path");
+    if ((args.mode == "sample" || args.mode == "view") && (args.budget < 1000 || args.budget > (args.mode == "view" ? 5000000U : 1000000U))) throw std::runtime_error("invalid display budget");
+    if (args.mode == "sample" && (args.radius < 0 || args.near_share < 0 || args.near_share > 1)) throw std::runtime_error("invalid sample neighborhood");
     if (args.mode == "filter" && args.filter != "box" && args.filter != "screenPolygon" && args.filter != "voxel" && args.filter != "sor" && args.filter != "radius") throw std::runtime_error("unsupported large-cloud filter");
     if (args.filter == "voxel" && (args.leaf < .001 || args.leaf > 100)) throw std::runtime_error("invalid voxel leaf");
     if ((args.filter == "sor" || args.filter == "radius") && (args.neighbors < 1 || args.neighbors > 100)) throw std::runtime_error("invalid neighbor count");
@@ -135,15 +148,17 @@ void write_header(std::ofstream& output, std::size_t count) {
     write_count(output, count);
     output << "\nDATA binary\n";
 }
-void report(std::size_t count, const Bounds& bounds) {
+void report(std::size_t count, const Bounds& bounds, const std::string& extra = "") {
     std::cout << "{\"point_count\":" << count << ",\"bounds\":[";
     for (int i = 0; i < 3; ++i) {
         if (i) std::cout << ',';
         std::cout << (std::isfinite(bounds.min[i]) ? bounds.min[i] : 0.0);
     }
     for (int i = 0; i < 3; ++i) std::cout << ',' << (std::isfinite(bounds.max[i]) ? bounds.max[i] : 0.0);
-    std::cout << "]}";
+    std::cout << "]" << extra << "}";
 }
+#include "surface_repair.hpp"
+
 void filter(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) {
     std::ofstream output(args.output, std::ios::binary);
     if (!output) throw std::runtime_error("failed to create output PCD");
@@ -210,10 +225,44 @@ void sample(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) 
     near_count = std::min(near.size(), args.budget - far_count);
     std::ofstream output(args.output, std::ios::binary);
     if (!output) throw std::runtime_error("failed to create sample");
-    output.write(reinterpret_cast<const char*>(near.data()), static_cast<std::streamsize>(near_count * sizeof(Point)));
-    output.write(reinterpret_cast<const char*>(far.data()), static_cast<std::streamsize>(far_count * sizeof(Point)));
+    // 渐增显示按比例交织近区与远区，暂停在任意前缀时仍可看到全局轮廓。
+    const auto total = near_count + far_count;
+    std::size_t near_written = 0, far_written = 0;
+    for (std::size_t i = 0; i < total; ++i) {
+        const auto next_near = (i + 1) * near_count / total;
+        const auto& point = next_near > near_written ? near[near_written++] : far[far_written++];
+        output.write(reinterpret_cast<const char*>(&point), sizeof(Point));
+    }
     if (!output) throw std::runtime_error("failed to write sample");
     report(static_cast<std::size_t>(count), bounds);
+}
+/** 按投影矩阵逐点筛选当前视锥；超过预算时不输出截断地图，避免误导人工编辑。 */
+void view(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) {
+    std::vector<Point> visible;
+    visible.reserve(args.budget);
+    Bounds bounds;
+    std::size_t total = 0, visible_count = 0;
+    const auto& m = args.matrix;
+    reader.for_each_xyz([&](float x, float y, float z) {
+        const Point p{x, y, z};
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+        ++total;
+        bounds.add(p);
+        const double w = m[3] * x + m[7] * y + m[11] * z + m[15];
+        if (w <= 0) return;
+        const double px = (m[0] * x + m[4] * y + m[8] * z + m[12]) / w;
+        const double py = (m[1] * x + m[5] * y + m[9] * z + m[13]) / w;
+        const double pz = (m[2] * x + m[6] * y + m[10] * z + m[14]) / w;
+        if (px < -1 || px > 1 || py < -1 || py > 1 || pz < -1 || pz > 1) return;
+        ++visible_count;
+        if (visible_count <= args.budget) visible.push_back(p);
+        else if (visible_count == args.budget + 1) std::vector<Point>().swap(visible);
+    });
+    std::ofstream output(args.output, std::ios::binary);
+    if (!output) throw std::runtime_error("failed to create view output");
+    if (visible_count <= args.budget) output.write(reinterpret_cast<const char*>(visible.data()), static_cast<std::streamsize>(visible.size() * sizeof(Point)));
+    if (!output) throw std::runtime_error("failed to write view output");
+    report(total, bounds, ",\"visible_count\":" + std::to_string(visible_count) + ",\"over_budget\":" + (visible_count > args.budget ? "true" : "false"));
 }
 }
 int main(int argc, char** argv) {
@@ -221,7 +270,10 @@ int main(int argc, char** argv) {
         const auto args = parse(argc, argv);
         ros_tool_suite::mapping::PCDReader reader(args.input);
         reader.read_header();
-        if (args.mode == "sample") sample(args, reader); else filter(args, reader);
+        if (args.mode == "sample") sample(args, reader);
+        else if (args.mode == "view") view(args, reader);
+        else if (args.mode == "repair") repair_surface(args, reader);
+        else filter(args, reader);
         return 0;
     } catch (const std::bad_alloc&) {
         std::cerr << "point cloud processing ran out of RAM; crop or voxel first\n";
