@@ -989,7 +989,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
           </div>
           <template v-if="protocol === 'pct'">
             <small class="task-protocol-note">PCT 使用 map 下的目标 XYZ；地面与选层由导航端判断。{{ pctHeightSource || '机高参数未读取。' }}</small>
-            <small v-if="!pctMapLoaded" class="task-protocol-note">未加载 PCT pickle。可继续打点并在点位编辑中填写 Z；建议到平台设置 → 离线地图加载层析缓存。</small>
+            <small v-if="!pctMapLoaded" class="task-protocol-note">地图打点需要先到平台设置 → 离线地图加载 PCT pickle，目标 Z 自动向下吸附地面；机器狗 body 位姿取点仍可使用。</small>
           </template>
           </div></div>
         </div>
@@ -1396,7 +1396,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                     @update:model-value="draft.heightReference = $event as 'ground' | 'body'; draft.heightNeedsReview = true; persistMapDraft()"
                   />
                 </div>
-                <p>地图查格点使用地面 Z，机器狗 body 位姿点使用机体中心 Z；导航端只对地面目标加一次机高。</p>
+                <p>两种 Z 都是 map 坐标系的绝对高度。地图打点从点击位置沿 −Z 查找 pickle 最近地面；机器狗 body 位姿点使用机体中心 Z。导航端只对地面目标加一次机高。</p>
                 <div v-if="draft.heightNeedsReview" class="task-actions">
                   <small>此点未取得可靠地面高度或由路线插值生成；请核对 Z 和参考后确认。</small>
                   <button type="button" :disabled="!draft.heightReference || !validTaskPose(draft)" @click="confirmPctHeight">确认此点高度</button>

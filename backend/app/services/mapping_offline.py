@@ -1,4 +1,4 @@
-"""功能说明：隔离离线大点云会话，调用 C++ 流式处理原始 PCD 与视锥预览。"""
+"""功能说明：隔离离线大点云会话，调用 C++ 流式处理原始 PCD 与完整预览。"""
 import atexit
 import base64
 import json
@@ -257,6 +257,26 @@ def _csv(values):
 
 
 def _sample(session, settings):
+    display_voxel = settings.get("displayVoxel")
+    if settings.get("full") is True or display_voxel is not None:
+        if display_voxel is not None and (isinstance(display_voxel, bool) or not isinstance(display_voxel, (int, float)) or
+                                          not math.isfinite(display_voxel) or not .001 <= display_voxel <= 100):
+            raise RuntimeError("显示体素尺寸须为 0.001～100 m")
+        sample_path = session.root / "sample.bin"
+        source = session.preview or session.current
+        try:
+            mode_args = ["--mode", "display", "--leaf", display_voxel] if display_voxel is not None else ["--mode", "full"]
+            info = _run([*mode_args, "--input", source, "--output", sample_path])
+            data = sample_path.read_bytes()
+            overlay = Path(str(session.preview) + ".added.bin") if session.preview and session.repair else None
+            added = overlay.read_bytes() if overlay and overlay.is_file() else b""
+        except (MemoryError, OSError) as exc:
+            raise RuntimeError(f"完整点云加载失败，请检查可用内存及临时磁盘空间：{exc}") from exc
+        finally:
+            sample_path.unlink(missing_ok=True)
+        return (data + added if added else data), {**info, "repair": session.repair if session.preview else None,
+                              "added_preview_count": len(added) // 12, "preview": session.preview is not None,
+                              "undo": len(session.undo), "redo": len(session.redo)}
     budget = settings.get("budget", 60000)
     matrix = settings.get("matrix")
     if matrix is not None:

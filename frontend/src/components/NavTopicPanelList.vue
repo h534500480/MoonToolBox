@@ -1849,7 +1849,7 @@ async function reconnect() {
     adapterState.value = "未配置地址";
     emitRosLog(
       "warning",
-      `${panelShellName()}未配置 rosbridge 地址，未启动连接。`,
+      `${panelShellName()}未配置 ROS 数据源地址，未启动连接。`,
     );
     return;
   }

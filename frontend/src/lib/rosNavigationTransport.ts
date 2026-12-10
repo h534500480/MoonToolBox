@@ -614,7 +614,7 @@ export class RosNavigationTransport implements NavigationTransport {
   /** 发布成功不代表接受；等待关联 context，超时按状态未知处理且不自动重发。 */
   private awaitAcknowledgement(
     kind: Pending["kind"],
-    publish: () => void,
+    publish: () => void | Promise<void>,
   ): Promise<CommandResult> {
     return new Promise((resolve) => {
       const timer = setTimeout(
@@ -637,14 +637,17 @@ export class RosNavigationTransport implements NavigationTransport {
         },
       };
       this.pending = pending;
-      try {
-        publish();
-      } catch (error) {
+      const onPublishError = (error: unknown) => {
         pending.finish({
           ok: false,
           uncertain: true,
           message: `发送结果未知：${(error as Error).message}`,
         });
+      };
+      try {
+        void Promise.resolve(publish()).catch(onPublishError);
+      } catch (error) {
+        onPublishError(error);
       }
     });
   }
@@ -786,8 +789,11 @@ export class RosNavigationTransport implements NavigationTransport {
       };
       this.machineCancel = pending;
       try {
-        this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.control : NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
+        const sent = this.adapter!.publish(this.protocol === "pct" ? PCT_NAVIGATION_TOPICS.control : NAVIGATION_TOPICS.control, "std_msgs/msg/String", {
           data: JSON.stringify({ command: "cancel" }),
+        });
+        void Promise.resolve(sent).catch((error: unknown) => {
+          pending.finish({ ok: false, uncertain: true, message: `取消命令发送结果未知：${(error as Error).message}` });
         });
       } catch (error) {
         pending.finish({ ok: false, message: `取消命令未发送：${(error as Error).message}` });

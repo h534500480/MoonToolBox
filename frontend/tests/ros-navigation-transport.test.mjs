@@ -420,7 +420,7 @@ for (const command of ["pause", "cancel"]) {
   );
   h.dispose();
 }
-{
+for (const [readyAtArrival, beforeArrival] of [[false, 3], [true, 3], [true, 5], [false, 9], [true, 42]]) {
   const listeners = new Map(), sent = [];
   const adapter = {
     getConnectionSnapshot: () => ({ connected: true }),
@@ -441,9 +441,14 @@ for (const command of ["pause", "cancel"]) {
   listeners.get("/nav_ndt_status")({ data: 1 });
   status(1, "", { last_result: "idle" });
   assert.equal(transport.available, true);
-  const runner = new NavigationRunner(transport, () => {});
+  let actions = 0;
+  const runner = new NavigationRunner(transport, () => {}, {
+    ready: () => null,
+    run: async () => { actions++; return { ok: true, message: "完成" }; },
+  });
   const task = { id: "pct-task", name: "PCT", planner: "pct", frame: "map", createdAt: new Date().toISOString(),
-    points: [{ id: "a", name: "一", x: 1, y: 2, z: -0.36581873893737793, yaw: 0, heightReference: "ground" },
+    points: [{ id: "a", name: "一", x: 1, y: 2, z: -0.36581873893737793, yaw: 0, heightReference: "ground",
+      arrivalCommand: beforeArrival === 5 ? "到点动作测试" : "" },
       { id: "b", name: "二", x: 2, y: 3, z: 0.13418126106262207, yaw: 0, heightReference: "body" }] };
   const invalid = await transport.sendGoal({ runId: "invalid", goalId: "invalid", taskId: task.id,
     frame: "map", index: 0, point: { ...task.points[0], heightNeedsReview: true } });
@@ -457,21 +462,30 @@ for (const command of ["pause", "cancel"]) {
   assert.equal(first.data.context.point_index, 1);
   status(3, first.data.request_planid);
   await starting;
-  status(6, first.data.request_planid, {}, { nav_ready: false });
+  status(beforeArrival, first.data.request_planid);
+  status(6, first.data.request_planid, {}, { nav_ready: readyAtArrival });
   await tick();
-  assert.equal(runner.state.status, "awaiting_ready");
-  assert.equal(sent.filter(item => item.topic === "/nav_goal_request").length, 1);
-  status(1, "", { last_result: "idle" });
-  await tick();
+  if (!readyAtArrival) {
+    assert.equal(runner.state.status, "awaiting_ready");
+    assert.equal(sent.filter(item => item.topic === "/nav_goal_request").length, 1);
+    // 现场保留上一点到点上下文；无需先切换为空编号 READY 才能续发。
+    status(6, first.data.request_planid);
+    await tick();
+  }
   const requests = sent.filter(item => item.topic === "/nav_goal_request");
   assert.equal(requests.length, 2);
+  assert.equal(actions, beforeArrival === 5 ? 1 : 0, "阻塞后到点仍须执行指令再续发");
+  assert.equal(requests[1].data.context.point_index, 2);
   assert.equal(requests[1].data.pose.z, 0.13418126106262207);
   assert.equal(requests[1].data.pose.height_reference, "body");
   assert.notEqual(requests[0].data.request_planid, requests[1].data.request_planid);
-  status(3, requests[1].data.request_planid);
-  status(6, requests[1].data.request_planid);
+  status(6, first.data.request_planid);
   await tick();
-  assert.equal(runner.state.status, "completed");
+  assert.equal(sent.filter(item => item.topic === "/nav_goal_request").length, 2, "重复到点反馈不能重复下发");
+  status(3, requests[1].data.request_planid);
+  status(6, requests[1].data.request_planid, {}, { nav_ready: false });
+  await tick();
+  assert.equal(runner.state.status, "completed", "最后一点完成不应等待下一目标派发就绪");
   status(1, "", { last_result: "idle" });
   const again = runner.start(task);
   await tick();
@@ -491,6 +505,17 @@ for (const command of ["pause", "cancel"]) {
   status(8);
   assert.equal((await cancelling).ok, true);
   assert.equal(runner.state.status, "cancelled");
+  const singleStarting = runner.start({ ...task, points: task.points.slice(0, 1) });
+  await tick();
+  const singleId = sent.filter(item => item.topic === "/nav_goal_request").at(-1).data.request_planid;
+  status(3, singleId);
+  await singleStarting;
+  const requestCount = sent.filter(item => item.topic === "/nav_goal_request").length;
+  status(6, singleId, {}, { nav_ready: false });
+  await tick();
+  assert.equal(runner.state.status, "completed", "单点 PCT 任务到点后应直接完成");
+  assert.equal(runner.state.completed, 1);
+  assert.equal(sent.filter(item => item.topic === "/nav_goal_request").length, requestCount);
   runner.dispose(); transport.dispose();
 }
 console.log(

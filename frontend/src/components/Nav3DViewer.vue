@@ -49,6 +49,7 @@ interface OfflineMapVisualSettings {
   displayMode?: OfflineMapDisplayMode;
   pointSize?: number;
   pointColor?: string;
+  layerContrast?: number;
   voxelColor?: string;
 }
 
@@ -242,7 +243,7 @@ const mountRef = ref<HTMLDivElement | null>(null);
 const connectionLabel = ref("未连接");
 const sceneStatus = ref("等待显示项");
 const pickWarning = ref("");
-const baseLinkHudText = ref("等待 rosbridge 连接");
+const baseLinkHudText = ref("等待 ROS 连接");
 
 interface NavPoseAnchor {
   topic: string;
@@ -495,6 +496,7 @@ let offlineMapVoxelCenters: Float32Array | null = null;
 let offlineMapVoxelSize = 0.1;
 let offlineMapPointSize = 0.06;
 let offlineMapPointColor = "#d7dee8";
+let offlineMapLayerContrast = 0.45;
 let offlineMapVoxelColor = "#a79d86";
 let offlineVoxelAnimationStartMs = 0;
 let offlineVoxelAnimationDurationSeconds = 0;
@@ -555,13 +557,13 @@ watch(() => [props.navigationProtocol, props.fixedFrame], () => {
 const canConsumeTopicData = computed(() => connectionLabel.value === "已连接");
 const emptyStateText = computed(() => {
   if (connectionLabel.value === "未配置地址") {
-    return "请先填写 rosbridge 地址，再启动三维主视图。";
+    return "请先填写 ROS 数据源地址，再启动三维主视图。";
   }
   if (connectionLabel.value === "连接失败") {
-    return "当前未连接 rosbridge，仅显示基础网格和坐标轴。";
+    return "当前未连接 ROS，仅显示基础网格和坐标轴。";
   }
   if (connectionLabel.value !== "已连接") {
-    return "等待 rosbridge 连接成功后再开始订阅并渲染话题。";
+    return "等待 ROS 连接成功后再开始订阅并渲染话题。";
   }
   return "当前没有主视图显示项，请从右侧话题列表添加。";
 });
@@ -2180,6 +2182,7 @@ function buildPointCloudColorBuffer(
   positions: number[],
   baseColorText: string,
   emissiveIntensity = 0,
+  layerContrast = 1,
 ) {
   const pointCount = Math.floor(positions.length / 3);
   const colors = new Float32Array(pointCount * 3);
@@ -2216,11 +2219,9 @@ function buildPointCloudColorBuffer(
         Math.floor(sortedZValues.length * 0.75),
       )
     ];
-  const upperReferenceRange = Math.max(
-    0.08,
-    upperQuartileZ - medianZ,
-    sortedZValues[sortedZValues.length - 1] - medianZ,
-  );
+  // 用高分位而非最高孤立点确定分层跨度；低对比度由调用方按场景传入。
+  const upperReferenceRange = Math.max(0.08, upperQuartileZ - medianZ,
+    sortedZValues[Math.min(sortedZValues.length - 1, Math.floor(sortedZValues.length * 0.95))] - medianZ);
   const complementaryColor = new THREE.Color().setHSL(
     (baseHsl.h + 0.5) % 1,
     Math.min(1, Math.max(0.45, baseHsl.s * 0.95 + 0.06)),
@@ -2241,7 +2242,7 @@ function buildPointCloudColorBuffer(
       1,
       Math.max(0, -relativeHeight * 0.45),
     );
-    const obstacleBlend = positiveHeightRatio * positiveHeightRatio;
+    const obstacleBlend = positiveHeightRatio * positiveHeightRatio * Math.max(0, Math.min(1.5, layerContrast));
     color
       .copy(baseColor)
       .lerp(complementaryColor, Math.min(0.82, obstacleBlend * 0.78));
@@ -2644,7 +2645,7 @@ function updateOfflineMapPointCloudGeometry() {
   geometry.setAttribute(
     "color",
     new THREE.BufferAttribute(
-      buildPointCloudColorBuffer(positions, offlineMapPointColor),
+      buildPointCloudColorBuffer(positions, offlineMapPointColor, 0, offlineMapLayerContrast),
       3,
     ),
   );
@@ -2850,10 +2851,17 @@ function updateOfflineMapVisualSettings(settings: OfflineMapVisualSettings) {
       offlineMapPoints.material.needsUpdate = true;
     }
   }
-  if (typeof settings.pointColor === "string" && settings.pointColor) {
+  let recolorOfflinePoints = false;
+  if (typeof settings.pointColor === "string" && settings.pointColor && settings.pointColor !== offlineMapPointColor) {
     offlineMapPointColor = settings.pointColor;
-    updateOfflineMapPointCloudGeometry();
+    recolorOfflinePoints = true;
   }
+  if (typeof settings.layerContrast === "number" && Number.isFinite(settings.layerContrast)) {
+    const contrast = Math.max(0, Math.min(1.5, settings.layerContrast));
+    recolorOfflinePoints ||= contrast !== offlineMapLayerContrast;
+    offlineMapLayerContrast = contrast;
+  }
+  if (recolorOfflinePoints) updateOfflineMapPointCloudGeometry();
   if (typeof settings.voxelColor === "string" && settings.voxelColor) {
     offlineMapVoxelColor = settings.voxelColor;
     offlineVoxelBaseColor.set(offlineMapVoxelColor);
@@ -2941,7 +2949,7 @@ function attachOfflineMapPointCloud(payload: OfflineMapPointCloudPayload) {
   geometry.setAttribute(
     "color",
     new THREE.BufferAttribute(
-      buildPointCloudColorBuffer(initialPositions, offlineMapPointColor),
+      buildPointCloudColorBuffer(initialPositions, offlineMapPointColor, 0, offlineMapLayerContrast),
       3,
     ),
   );
@@ -3791,11 +3799,11 @@ async function resolveInitialPoseStartPoint(event: MouseEvent, pctWaypoint = fal
   if (pctWaypoint) {
     if (normalizeFrameId(props.fixedFrame || "map") !== "map") {
       reportPickWarning("PCT 目标使用 map 坐标系；请在 ROS 接入设置中切换固定坐标系。");
-      return fallback;
+      return null;
     }
     if (!pctMapSession) {
-      reportPickWarning("未加载 PCT pickle。可继续打点，但须核对地面 Z 后才能下发；建议先加载层析缓存。");
-      return fallback;
+      reportPickWarning("PCT 地图打点需要先加载 pickle，目标 Z 将从点击位置向下查找地面高度。");
+      return null;
     }
     if (!camera || !renderer || !pctPreviewLayer) return null;
     const rect = renderer.domElement.getBoundingClientRect();
@@ -3809,14 +3817,14 @@ async function resolveInitialPoseStartPoint(event: MouseEvent, pctWaypoint = fal
       return null;
     }
     try {
-      const result = await queryPctMapCell(pctMapSession, sample.x, sample.y, sample.layer);
+      const result = await queryPctMapCell(pctMapSession, sample.x, sample.y, sample.layer, sample.z);
       if (result.hit && [result.x, result.y, result.z].every(Number.isFinite)) {
         pctWaypointHeightNeedsReview = false;
         return new THREE.Vector3(result.x!, result.y!, result.z!);
       }
-      reportPickWarning(result.message || "当前可见层的格点没有有效地表高度，请重新点选。");
+      reportPickWarning(result.message || "点击位置下方没有有效的 pickle 地面高度，请重新点选。");
     } catch (error) {
-      reportPickWarning(`PCT 可见层查格失败：${(error as Error).message}；请确认后端服务与地图会话。`);
+      reportPickWarning(`PCT 向下查地面失败：${(error as Error).message}；请确认后端服务与地图会话。`);
     }
     return null;
   }
@@ -4269,7 +4277,7 @@ function formatHudCoordinate(value: number) {
 
 function updateBaseLinkHud() {
   if (connectionLabel.value !== "已连接") {
-    baseLinkHudText.value = "等待 rosbridge 连接";
+    baseLinkHudText.value = "等待 ROS 连接";
     return;
   }
 
@@ -5782,9 +5790,9 @@ async function reconnectAndResubscribe() {
 
   if (!props.url && props.provider !== "mock") {
     connectionLabel.value = "未配置地址";
-    sceneStatus.value = "请先填写 rosbridge 地址";
+    sceneStatus.value = "请先填写 ROS 数据源地址";
     updateBaseLinkHud();
-    emitRosLog("warning", "三维主视图未配置 rosbridge 地址，未启动连接。");
+    emitRosLog("warning", "三维主视图未配置 ROS 数据源地址，未启动连接。");
     return;
   }
 

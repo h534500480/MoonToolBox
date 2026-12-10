@@ -6,6 +6,22 @@ export interface SampleConfig {
   nearShare: number;
 }
 
+/** 每个体素保留首个真实输入点；结果只供显示，不可作为编辑源数据。 */
+export function displayVoxelPoints(points: Float32Array, leaf: number): Float32Array {
+  if (!Number.isFinite(leaf) || leaf < .001 || leaf > 100) throw Error("显示体素尺寸须为 0.001～100 m");
+  const seen = new Set<string>();
+  const indices: number[] = [];
+  for (let i = 0; i < points.length; i += 3) {
+    const key = `${Math.floor(points[i] / leaf)},${Math.floor(points[i + 1] / leaf)},${Math.floor(points[i + 2] / leaf)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    indices.push(i);
+  }
+  const result = new Float32Array(indices.length * 3);
+  indices.forEach((index, at) => result.set(points.subarray(index, index + 3), at * 3));
+  return result;
+}
+
 /** 两个有界蓄水池分别保留近区细节和远区轮廓，输入点顺序不决定最终密度。 */
 export function sampleCloud(points: Float32Array, config: SampleConfig): Float32Array {
   const budget = Math.max(1000, Math.min(300000, Math.floor(config.budget)));

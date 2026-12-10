@@ -106,7 +106,7 @@ export function createPctPreviewLayer(preview: PctMapPreview, voxelBudget = DEFA
     return visible[blocked ? "blocked" : "ground"];
   }
 
-  /** 颜色仅更新抽样显示缓冲，红色判据仍使用后端给出的原始代价与阈值。 */
+  /** 颜色仅更新抽样显示缓冲；阈值分类不变，类别内用代价调节设定颜色的明度。 */
   function updatePalettes(refresh = true) {
     const materialColors = {
       ground: new THREE.Color(visualSettings.groundColor),
@@ -114,14 +114,28 @@ export function createPctPreviewLayer(preview: PctMapPreview, voxelBudget = DEFA
       traversable: new THREE.Color(visualSettings.traversableColor),
       ceiling: new THREE.Color(visualSettings.ceilingColor),
     };
+    const groundHsl = materialColors.ground.getHSL({ h: 0, s: 0, l: 0 });
+    const blockedHsl = materialColors.blocked.getHSL({ h: 0, s: 0, l: 0 });
     for (const kind of KINDS) {
       const cloud = preview.clouds[kind];
       const palette = colors.get(kind)!;
       const base = materialColors[kind];
+      const shaded = new THREE.Color();
       for (let index = 0; index < cloud.points; index++) {
         const offset = index * 3;
-        const color = kind === "ground" && cloud.costs[index] > preview.cost_threshold
-          ? materialColors.blocked : base;
+        let color = base;
+        if (kind === "ground") {
+          const cost = Math.max(0, cloud.costs[index]);
+          const blocked = cost > preview.cost_threshold;
+          const hsl = blocked ? blockedHsl : groundHsl;
+          // 后端以 1e6 表示不可通行；封顶只影响预览明度，不能让异常值吞没普通代价差异。
+          const ratio = blocked
+            ? Math.min(1, (cost - preview.cost_threshold) / Math.max(1, preview.cost_threshold * 2))
+            : Math.min(1, cost / preview.cost_threshold);
+          shaded.setHSL(hsl.h, hsl.s, Math.max(0.16, Math.min(0.86,
+            hsl.l + (blocked ? -0.04 - ratio * 0.2 : 0.13 - ratio * 0.18))));
+          color = shaded;
+        }
         palette[offset] = color.r;
         palette[offset + 1] = color.g;
         palette[offset + 2] = color.b;

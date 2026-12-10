@@ -88,9 +88,19 @@ const blocked = createPctPreviewLayer({ ...preview, clouds: {
 } });
 blocked.setVisualSettings({ ...DEFAULT_PCT_VISUAL_SETTINGS, blockedColor: '#ff0000' });
 frames.splice(0).forEach(frame => frame());
-assert.ok(blocked.group.getObjectByName('pct-ground').geometry.getAttribute('color').array[0] > 0.9,
-  '高代价地表应使用可配置的阻塞颜色');
+const blockedColor = blocked.group.getObjectByName('pct-ground').geometry.getAttribute('color').array;
+assert.ok(blockedColor[0] > blockedColor[1] * 3,
+  '高代价地表应保持可配置的阻塞颜色色相');
 blocked.dispose();
+const graded = createPctPreviewLayer({ ...preview, clouds: {
+  ground: { points: 4, positions: Float32Array.from([0,0,0, 1,0,0, 2,0,0, 3,0,0]),
+    costs: Float32Array.from([0, 15, 25, 55]), layers: Uint32Array.from([0,0,0,0]) },
+  traversable: cloud([], 0), ceiling: cloud([], 0),
+} });
+const gradedColors = graded.group.getObjectByName('pct-ground').geometry.getAttribute('color').array;
+assert.ok(gradedColors[0] > gradedColors[3], '普通地表代价升高时颜色应加深');
+assert.ok(gradedColors[6] > gradedColors[9], '高代价区内也应继续加深');
+graded.dispose();
 const categories = createPctPreviewLayer({ ...preview, clouds: {
   ground: { points: 2, positions: Float32Array.from([0, 0, 0, 1, 0, 0]),
     costs: Float32Array.from([5, 30]), layers: Uint32Array.from([0, 0]) },

@@ -1,5 +1,6 @@
 """功能说明：四模块 API 与公共文件、ROS 诊断入口。"""
 import mimetypes
+import pickle
 import os
 import secrets
 import uuid
@@ -57,13 +58,15 @@ from app.services.ros_runtime_params import list_ros_runtime_params
 from app.services.system_actions import open_path_in_system
 from app.services.imu_calibration import analyze_imu_bag, inspect_imu_bag, run_imu_calibration
 from app.services.mapping_offline import (
-    MAX_UPLOAD, create_session, edit_session, export_path, preview_session,
+    create_session, edit_session, export_path, preview_session,
     remove_session, sample_session, start_live_session, live_status, stop_live_session,
 )
+from app.services.mapping_pct import import_pct, remove_pct, sample_pct, preview_pct, edit_pct, export_pct
 import json
 
 import re
 import shutil
+import tempfile
 from app.services.mapping_offline import SESSION_ROOT
 
 
@@ -172,7 +175,7 @@ def _require_pct_generation_access(request: Request):
     supplied = request.headers.get("X-PCT-Access-Token", "")
     if page.scheme == "https" and token and secrets.compare_digest(supplied, token):
         return
-    raise HTTPException(status_code=403, detail="PCT 生成仅限本机页面，或通过 HTTPS 页面并携平台访问令牌使用")
+    raise HTTPException(status_code=403, detail="PCT 文件操作仅限本机页面，或通过 HTTPS 页面并携平台访问令牌使用")
 
 
 @router.post("/tools/pcd_tile/pct-generate")
@@ -252,9 +255,12 @@ async def post_pct_map_raycast(session: str, payload: dict):
 
 @router.post("/tools/ros_nav_test/pct-map/{session}/cell")
 async def post_pct_map_cell(session: str, payload: dict):
-    """只查询前端已拾取可见层的原始格点，不重新做跨层射线选择。"""
+    """带 Z 时沿竖直方向查下方地面，旧客户端仍可按层号查格。"""
     preview = _current_pct_map(session)
     try:
+        if "z" in payload:
+            return await run_in_threadpool(preview.query_ground_below, float(payload["x"]),
+                                           float(payload["y"]), float(payload["z"]))
         return await run_in_threadpool(preview.query_cell, float(payload["x"]),
                                        float(payload["y"]), int(payload["layer"]))
     except (KeyError, ValueError, TypeError) as exc:
@@ -270,13 +276,102 @@ def _mapping_sample_response(payload, session_id):
     })
 
 
+def _mapping_pct_response(payload, session_id):
+    data, meta = payload
+    return Response(content=data, media_type="application/octet-stream", headers={
+        "X-PCT-Edit-Session": session_id,
+        "X-PCT-Edit-Meta": json.dumps(meta, ensure_ascii=True, separators=(",", ":")),
+        "Cache-Control": "no-store",
+    })
+
+
+@router.post("/mapping/pct/import")
+async def post_mapping_pct_import(request: Request):
+    """受限反序列化整张地图；预览点数参数绝不截断后端编辑数据。"""
+    _require_pct_generation_access(request)
+    SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+    try:
+        expected = int(request.headers.get("content-length", "0"))
+        if expected and shutil.disk_usage(SESSION_ROOT).free < expected * 3 + 256 * 1024**2:
+            raise ValueError("临时磁盘不足，PCT 编辑至少需要输入文件三倍容量及 256 MB")
+        descriptor, upload = tempfile.mkstemp(prefix="pct_upload_", suffix=".pickle", dir=SESSION_ROOT)
+        path = Path(upload)
+        try:
+            size = 0
+            with os.fdopen(descriptor, "wb") as output:
+                async for chunk in request.stream():
+                    size += len(chunk)
+                    if size % (64 * 1024**2) < len(chunk) and shutil.disk_usage(SESSION_ROOT).free < 256 * 1024**2:
+                        raise ValueError("PCT 上传期间临时磁盘剩余空间不足 256 MB")
+                    output.write(chunk)
+            if not size:
+                raise ValueError("PCT 文件为空")
+            threshold = float(request.headers.get("X-PCT-Cost-Threshold", "20"))
+            body_height = float(request.headers.get("X-PCT-Body-Height", "0.5"))
+            session_id = await run_in_threadpool(import_pct, path, threshold, body_height)
+            try:
+                display = json.loads(request.headers.get("X-Mapping-View") or "{}")
+                return _mapping_pct_response(await run_in_threadpool(sample_pct, session_id, display), session_id)
+            except BaseException:
+                remove_pct(session_id)
+                raise
+        finally:
+            path.unlink(missing_ok=True)
+    except (ValueError, RuntimeError, TypeError, OSError, MemoryError, pickle.UnpicklingError) as exc:
+        raise HTTPException(status_code=400, detail=f"PCT 导入失败：{exc}") from exc
+
+
+@router.post("/mapping/pct/{session_id}/sample")
+def post_mapping_pct_sample(session_id: str, payload: dict, request: Request):
+    _require_pct_generation_access(request)
+    try:
+        return _mapping_pct_response(sample_pct(session_id, payload), session_id)
+    except (ValueError, RuntimeError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/pct/{session_id}/preview")
+def post_mapping_pct_preview(session_id: str, payload: dict, request: Request):
+    _require_pct_generation_access(request)
+    try:
+        preview_pct(session_id, payload.get("category"), payload.get("spec") or {})
+        return _mapping_pct_response(sample_pct(session_id, payload.get("display") or {}), session_id)
+    except (ValueError, RuntimeError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/mapping/pct/{session_id}/edit")
+def post_mapping_pct_edit(session_id: str, payload: dict, request: Request):
+    _require_pct_generation_access(request)
+    try:
+        edit_pct(session_id, payload.get("action"))
+        return _mapping_pct_response(sample_pct(session_id, payload.get("display") or {}), session_id)
+    except (ValueError, RuntimeError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/mapping/pct/{session_id}/download")
+def get_mapping_pct_download(session_id: str, request: Request, name: str = "mapping"):
+    _require_pct_generation_access(request)
+    try:
+        safe_name = re.sub(r"[^\w\-]", "_", name)[:80] or "mapping"
+        return FileResponse(export_pct(session_id), media_type="application/octet-stream", filename=f"{safe_name}.pickle")
+    except (ValueError, RuntimeError, TypeError, OSError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/mapping/pct/{session_id}")
+def delete_mapping_pct(session_id: str, request: Request):
+    _require_pct_generation_access(request)
+    remove_pct(session_id)
+    return {"status": "ok"}
+
+
 @router.post("/mapping/offline/import")
 async def post_mapping_offline_import(request: Request):
     try:
         SESSION_ROOT.mkdir(parents=True, exist_ok=True)
         expected = int(request.headers.get("content-length", "0"))
-        if expected > MAX_UPLOAD:
-            raise RuntimeError("PCD 超过 8 GB 上传上限")
         if expected and shutil.disk_usage(SESSION_ROOT).free < expected * 2 + 256 * 1024**2:
             raise RuntimeError("临时磁盘空间不足，至少预留原始文件两倍容量及 256 MB")
         session_id, session = create_session()
@@ -285,15 +380,13 @@ async def post_mapping_offline_import(request: Request):
             with session.current.open("wb") as output:
                 async for chunk in request.stream():
                     size += len(chunk)
-                    if size > MAX_UPLOAD:
-                        raise RuntimeError("PCD 超过 8 GB 上传上限")
                     if size % (64 * 1024**2) < len(chunk) and shutil.disk_usage(SESSION_ROOT).free < 256 * 1024**2:
                         raise RuntimeError("临时磁盘剩余空间不足 256 MB")
                     output.write(chunk)
             if size == 0:
                 raise RuntimeError("PCD 文件为空")
             view_header = request.headers.get("X-Mapping-View")
-            settings = json.loads(view_header) if view_header else {"budget": 60000, "camera": [0, 0, 0], "radius": 0, "nearShare": .75}
+            settings = json.loads(view_header) if view_header else {"full": True}
             return _mapping_sample_response(await run_in_threadpool(sample_session, session_id, settings), session_id)
         except BaseException:
             remove_session(session_id)

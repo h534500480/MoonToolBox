@@ -856,3 +856,100 @@
 - 目标：将本轮建图、PCT 层析、导航交互及地表修补的功能代码、文档和测试整理为一个可追溯版本。
 - 文件：本轮变更的 `backend/`、`cpp/`、`frontend/`、`docs/` 及 `.agents/` 文件；仅供视觉验收的 `design-qa.md` 留在本地。
 - 验证与限制：前端类型检查、生产构建、建图与导航执行回归、29 项后端定向测试通过。真实 ROS 设备、超大点云及浏览器坐标轴手柄交互尚未验证。PCT CUDA 原算法保留 GPLv2 许可，整体分发前须核对许可义务。
+
+## 2026-10-20 离线 PCD 取消动态加载与点数上限
+
+- 目标：离线点云不随视角重载，不再按最大点数截断或拒绝显示；资源不足时直接报错。
+- 文件：`cpp/src/mapping_edit_cli/main.cpp`、`backend/app/services/mapping_offline.py`、`backend/app/api/routes.py`、`frontend/src/{composables/useMapping.ts,lib/mapping/{offlineClient.ts,mapping.worker.ts},components/MappingWorkspace.vue}`、`tests/test_mapping_clip.py`、`docs/{MAPPING_WORKSPACE,SURFACE_REPAIR}.md`、项目地图与本记录。
+- 变更：C++ 新增流式完整 XYZ 输出模式；离线导入、归档结束及编辑预览都一次返回完整阶段数据。删除相机变化重扫、暂停刷新、点数阈值及浏览器压缩 PCD 的 100 万点限制；离线上传不再设 8 GB 硬上限。实时浏览器预览及实时归档的独立资源限制不变。
+- 验证与限制：C++ Release 构建、前端类型检查、建图前端回归及 20 项后端定向测试通过。大 PCD 的浏览器内存、GPU 和后端响应峰值尚未实测；进程遭系统终止时无法保证页面收到可读错误。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-20 离线点云增加仅显示降采样
+
+- 目标：可配置离线点云显示密度，同时保证所有实际点云处理落在完整原始编辑阶段。
+- 文件：`cpp/src/mapping_edit_cli/main.cpp`、`backend/app/services/mapping_offline.py`、`frontend/src/{composables/useMapping.ts,components/MappingWorkspace.vue,lib/mapping/{offlineClient.ts,mapping.worker.ts,sample.ts}}`、前后端建图测试、`docs/{MAPPING_WORKSPACE,SURFACE_REPAIR}.md`、项目地图与本记录。
+- 变更：新增可关闭的显示体素尺寸配置（默认关闭）；C++ 每格保留一个真实原始点，元数据仍报告完整点数；浏览器解析的压缩 PCD 只对渲染数组执行同样的首点采样。滤波、裁剪、修补与导出使用完整 PCD／Worker 源数组。加载后手动应用显示设置，不跟随相机动态刷新；配置保存在当前浏览器。
+- 验证与限制：C++ Release 构建、前端类型检查与生产构建、建图前端回归和 21 项后端定向测试通过。显示降采样可能减少可直接拾取的参考点，必要时缩小体素或关闭；真实超大地图和实机交互尚未验证。未修改外部 `ros_loc_nav`，未提交或推送。
+## 2026-10-21 PCT 代价与离线点云渐变显示
+
+- 目标：使 PCT 普通／高代价地表各自按原始代价加深；建图离线点云按稳健平均高度渐变；降低并开放平台离线 PCD 分层增强对比度。
+- 文件：`frontend/src/lib/scene/{pctPreviewLayer,mappingLayer}.ts`、`frontend/src/lib/mapping/model.ts`、`frontend/src/composables/{useMapping,useNavigationController}.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/App.vue`、`backend/app/catalog.py`、相关前端测试、`docs/{PCT_MAP_PREVIEW,MAPPING_WORKSPACE}.md`、项目地图和本记录。
+- 变更：PCT 保持原阈值分类，仅按代价调节基色明度；建图离线预览按截尾均值和分位高度计算 GPU 顶点颜色；平台离线地图新增 `offline_map_layer_contrast`（默认 0.45，范围 0～1.5），分层范围由最高点改为 95% 分位点，现有话题分层增强仍保留默认强度 1。
+- 验证与限制：前端类型检查、生产构建、PCT／离线高度渐变单测及建图基础回归通过；实机／超大地图视觉验收尚未验证。此次均只调整浏览器预览，不修改点云、pickle 或导航判定；未修改外部 `ros_loc_nav`，未提交或推送。
+## 2026-10-21 建图工作台接入全量 PCT pickle 分类编辑
+
+- 目标：沿用离线 PCD 的预览／处理／撤销交互，新增 PCT 全量导入、分类显示与按类别和层索引处理，确保高代价区新增点仍保留高代价属性。
+- 文件：`backend/app/services/mapping_pct.py`、`backend/app/api/routes.py`、`backend/app/main.py`、`frontend/src/lib/mapping/{pctClient,model}.ts`、`frontend/src/lib/scene/mappingLayer.ts`、`frontend/src/composables/useMapping.ts`、`frontend/src/components/{MappingWorkspace,SurfaceRepairPanel}.vue`、`frontend/src/pages/NavigationWorkspace.vue`、`tests/test_mapping_pct.py`、`frontend/tests/mapping-pct-client.test.mjs`、`docs/{MAPPING_PCT_EDIT,MAPPING_WORKSPACE}.md`、项目地图与本记录。
+- 变更：后端磁盘阶段持有完整五通道栅格；前端体素抽样仅影响预览；处理目标为单一类别与层，调用既有 C++ 滤波，落格时阻止覆盖其他地表类别，高代价补点赋予高代价；导出完整 pickle 并更新来源指纹和代价差分通道。
+- 验证与限制：前端类型检查／生产构建、分类协议与建图基础前端测试、4 项后端分类回写测试及既有 PCD/PCT 回归通过。大 pickle 的峰值内存／磁盘、浏览器主视图、真实导航端读取尚未验证；可通行机体为派生类别，删除会把对应地表标为不可通行。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-21 PCT 分类处理去掉层索引选择
+
+- 目标：点云处理只选择类别，不要求用户判断 PCT 层索引。
+- 文件：`backend/app/services/mapping_pct.py`、`backend/app/api/routes.py`、`frontend/src/lib/mapping/{pctClient,model}.ts`、`frontend/src/lib/scene/mappingLayer.ts`、`frontend/src/composables/useMapping.ts`、`frontend/src/components/{MappingWorkspace,SurfaceRepairPanel}.vue`、`tests/test_mapping_pct.py`、`docs/{MAPPING_PCT_EDIT,MAPPING_WORKSPACE}.md`、项目地图与本记录。
+- 变更：后端对所选类别按原层逐层调用点云处理，并将结果回写各自原层；空层跳过，任一层失败则不发布新预览。前端移除层索引控件、请求字段和拾取过滤，仍保留底层层号用于原层回写与地图结构。
+- 验证与限制：后端分类与相关回归共 20 项、前端类型检查、生产构建与分类协议测试通过；真实多层大地图的性能和地表修补效果尚未在实机验证。未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-21 修复 PCT 处理跨类别落格失败
+
+- 目标：避免体素质心落入其他地表类别导致 PCT 预览直接失败，同时保护原有类别数据。
+- 文件：`cpp/src/mapping_edit_cli/main.cpp`、`backend/app/services/mapping_pct.py`、`frontend/src/lib/mapping/pctClient.ts`、`frontend/src/composables/useMapping.ts`、前后端分类测试、`docs/MAPPING_PCT_EDIT.md`、项目地图与本记录。
+- 变更：C++ 体素滤波增加仅供 PCT 使用的 `--voxel-original 1` 参数，返回体素内真实源点而非质心，普通 PCD 仍保留质心算法。其他处理生成的冲突点跳过并回报数量，不覆盖其他类别；若结果全部冲突仍拒绝预览。预览／撤销时同步管理冲突提示状态。
+- 验证与限制：C++ Release 定向构建、后端相关 22 项测试、前端类型检查与分类协议测试通过；大地图和实际地表修补尚未实机验证。后端运行环境须使用重新构建的 `mapping_edit_cli`；未修改外部 `ros_loc_nav`，未提交或推送。
+
+## 2026-10-21 导航点位 1 后续路线只读诊断
+
+- 目标：检查点位 1 完成后，新路线是否已被导航端接收。
+- 修改文件：仅追加本任务记录，未修改业务代码或配置；项目地图无需更新。
+- 已确认：只读连接配置的 ws://10.10.15.3:9090，连续观察约 10 秒；/nav_status 保持 code=6、GOAL_REACHED、point_index=1、point_name=点位 1、request_completed=true、goal_active=false、request_sent=false，目标编号 7b35687a-fb87-4114-828a-4d797171432f 未变化；nav_ready=true，/nav_ndt_status=1。观察期未收到新目标请求或路径消息。
+- 结论与限制：导航端仍保留点位 1 完成状态，未观察到后续目标被接收；无法据此判断历史上是否曾发送但被拒绝。浏览器工具未接入用户现有标签页，前端队列、到点指令、等待时间及暂停状态尚未验证；未发送目标或控制指令。
+
+## 2026-10-21 PCT 3D 逐点派发链路检查与轮次结算修复
+
+- 目标：直接核查 PCT 任务启动、编号确认、到点反馈、就绪等待与后续点下发。
+- 修改文件：`frontend/src/lib/navigationRunner.ts`、`frontend/tests/ros-navigation-transport.test.mjs`、`docs/NAVIGATION_TASKS.md`、本任务记录。
+- 已确认并修复：dispatch 原先先检查 PCT 派发就绪，再判断是否还有点位；最后一点已完成但 nav_ready=false 时误停 awaiting_ready。新增回归先复现失败，再将轮次结算移至派发门禁之前。实际发送下一目标的就绪校验不变。
+- 定向验证：点位 1 完成时立即就绪、先未就绪后保持原编号 GOAL_REACHED 恢复就绪，均只发送一个新编号的点位 2；重复旧反馈不重复发送。最终点与单点任务到点时即使 nav_ready=false 仍正确完成。
+- 验证结果：navigation-runner、ros-navigation-transport、pct-navigation-status 回归、前端类型检查与生产构建通过；构建存在既有大分块提示。
+- 限制：以上派发测试使用隔离消息源；现场原页面队列、到点指令与暂停状态尚未验证，不能认定结算问题就是现场多点任务停住的根因。未发送现场移动或控制指令，未刷新用户页面，未提交或推送。项目地图无需调整，模块职责和协议保持不变。
+
+## 2026-10-22 PCT 地图打点向下查询 pickle 地面
+
+- 目标：PCT 3D 地图打点用点击位置沿 map 负 Z 查完整 pickle 地面，避免零高度回退及固定样本层号。
+- 修改文件：`backend/app/services/pct_map_preview.py`、`backend/app/api/routes.py`、`frontend/src/api/client.ts`、`frontend/src/components/Nav3DViewer.vue`、`frontend/src/components/NavigationTasks.vue`、`tests/test_pct_map_preview.py`、`docs/PCT_MAP_PREVIEW.md`、`docs/NAVIGATION_TASKS.md`、`.agents/PROJECT_OVERVIEW.md`、本记录。
+- 变更：新增同 XY 格全层向下查询，以可见未裁剪样本真实 XYZ 为起点，取不高于起点的最近有限地面高度，保存 ground；允许 1e-5 米浮点误差，不加机高。不加载 pickle、未命中样本、超出地图、下方无地面均不创建地图点；真实 body 取点和手工绝对 Z 编辑保留。接口 /cell 新增可选 z，旧 layer 请求兼容。
+- 验证：7 项 pickle 服务测试通过，覆盖负高度、多层无序、稀疏预览、无下方地面及非法输入；接口分支冒烟确认新 XYZ 与旧 layer 请求各走对应路径；PCT 显示裁剪与 ROS 导航传输回归、前端类型检查及生产构建通过（既有大分块提示）。
+- 限制：真实多层地图鼠标/触屏交互、现场运动尚未验证。向下查询使用全量 pickle，可能命中显示隐藏的下方地面，显示裁剪只限定点击起点；地面高度不保证可达性。前后端须同步更新并重启后端，未自动重启或刷新现有现场任务、未发送移动指令、未修改外部导航项目、未提交或推送。
+
+## 2026-10-22 修复 PCT 临时阻塞或未知状态到点后不续发
+
+- 目标：结合用户 11:10:49～11:10:59 导航端日志排查点位 1 完成后队列停住。
+- 已确认：日志 11:10:52 导航端判到点并清除 SCAN 路径；实时只读 /nav_status 的 a80757ae-fbc5-43b9-a019-d526344c5d54 与日志一致，保持点位 1、GOAL_REACHED、request_completed=true、goal_active=false、request_sent=false、nav_ready=true，定位 /nav_ndt_status=1。观察期无新目标请求。
+- 复现：执行器在 blocked 或 unknown 状态收到同编号 succeeded 时只记 completed，却不恢复 running；finishPoint 只在 running/executing/waiting 时推进，有到点动作也因状态门禁不执行。新增真实传输层隔离回归先得到请求数 1 而非 2 的失败，再修复。
+- 修改文件：frontend/src/lib/navigationRunner.ts、frontend/tests/ros-navigation-transport.test.mjs、docs/NAVIGATION_TASKS.md、.agents/PROJECT_OVERVIEW.md、本记录。
+- 变更：明确到点终态消除临时 blocked/unknown；继续遵守点位指令、等待、就绪门禁及暂停/取消意图，不自动重发未知目标。
+- 验证：正常、受阻 code=5、定位丢失 code=9、未知 code=42 后直接到点，立即/延迟就绪、到点指令及旧反馈去重通过；navigation-runner、ros-navigation-transport、pct-navigation-status 回归、类型检查、生产构建通过。构建有既有大分块提示。
+- 限制：现场日志缺少前端中间状态，无法证明本次现场恰好经过上述路径；此缺陷已代码复现并修复，真实机器人多点连续运动尚未验证。页面旧执行器须结束本轮后刷新再启动；未刷新现场页面、未补发或控制机器人、未提交或推送。
+
+## 2026-12-04 定位与导航接入 ROS Gateway
+
+- 目标：使用独立 ROS Gateway 获取定位和导航话题，并下发初始化位姿和导航指令。建图采集与归档继续使用 rosbridge。
+- 修改文件：`frontend/src/lib/ros/{liveAdapter,gatewayLiveAdapter,gatewayDiscovery,navigationSource}.ts`、`frontend/src/lib/ros/gatewaySdk/`、`frontend/src/lib/rosNavigationTransport.ts`、`frontend/src/composables/{useNavigationController,useTaskNavigation,usePlatformTelemetry,useMapping}.ts`、`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/components/{Nav3DViewer,NavTopicPanelList}.vue`、`frontend/tests/{ros-gateway,ros-lifecycle}.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图及本记录。
+- 变更：增加 `gateway` 数据源和独立的 HTTP(S) 管理地址，令牌按地址保存在当前页面内存。定位与导航共用网关双连接，支持已登记和授权临时订阅，ROS 发布等待网关确认，导航任务仍按业务状态话题确认。建图和 SSH 保留原连接配置。
+- 验证：前端类型检查、生产构建、Gateway 模拟集成、ROS 生命周期、导航传输、逐点执行及建图回归通过。Gateway 测试区分网关发布确认与导航业务确认，并验证断线后仅恢复订阅。
+- 限制：实际部署配置、真实 ROS 数据流及机器人指令尚未验证。全量运行时参数面板尚未接入 Gateway，已登记的 PCT 参数服务可供导航调用。生产构建提示大分块。
+
+## 2026-12-04 Gateway 地址拼接与令牌保存
+
+- 目标：Gateway 复用设备地址，管理端口和协议独立设置，并支持记住令牌。
+- 修改文件：`frontend/src/pages/NavigationWorkspace.vue`、`frontend/src/composables/useNavigationController.ts`、`frontend/src/lib/ros/{endpointSettings,gatewayDiscovery}.ts`、`frontend/tests/ros-endpoint-settings.test.mjs`、`docs/NAVIGATION_TASKS.md`、项目地图及本记录。
+- 变更：原完整管理地址由共用设备地址、HTTP(S) 和管理端口自动生成，默认端口 9080。旧版地址可拆分，旧主机冲突时沿用所选连接的数据源主机。用户勾选后按管理地址在当前浏览器记录令牌，取消勾选立即清理保存项。令牌存储键避开桌面版后端偏好同步。
+- 验证：地址迁移、令牌持久化与地址隔离用例、Gateway 模拟集成、ROS 生命周期回归、前端类型检查及生产构建通过。
+- 限制：现场网关登录和已安装发行版的浏览器交互尚未验证。
+
+## 2026-12-10 汇总当前分支修改
+
+- 目标：汇总当前工作区的 Gateway、建图与导航修改，提交到 `ROS_PLATFROM`。
+- 范围：现有前后端及 C++ 源码、定向测试、项目地图、使用说明、视觉验收记录。本次追加任务记录，项目地图已覆盖功能变更。
+- 验证：8 个前端定向测试文件、28 个后端测试、前端类型检查与生产构建通过。
+- 限制：未重新进行现场 ROS 和机器人验证。

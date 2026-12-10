@@ -23,7 +23,9 @@ watch(() => [corners.value, exclusions.value, method.value], () => {
 }, { deep: true });
 onUnmounted(() => { props.controller.repairDraft = null; });
 const ready = computed(() => props.controller.offlineReady && !props.controller.running && !props.controller.busy);
-const signature = computed(() => props.controller.offlineSession);
+const signature = computed(() => props.controller.pctSession
+  ? `${props.controller.pctSession}:${props.controller.pctEditCategory}`
+  : props.controller.offlineSession);
 watch(signature, () => { reference.value = undefined; corners.value = []; exclusions.value = []; drawing.value = null; stale.value = false; });
 watch(() => props.controller.snapshot, (next, previous) => {
   if (previous && next && !next.preview && (next.undo !== previous.undo || next.redo !== previous.redo)) {
@@ -134,7 +136,7 @@ defineExpose({ acceptSelection, acceptCloudSelection, reportPointMiss, moveVerte
   <details open class="surface-repair">
     <summary>地表修补</summary>
     <p>参考点决定“按哪一层地面拟合高度”，边界决定“补到哪里”。墙边、缺口和多层地图中，边界点不一定都属于目标地表，因此分开选。选完后点击顶点显示坐标轴，再调整范围、预览并确认应用。</p>
-    <p v-if="!controller.offlineReady">请先导入 PCD 或结束完整点云归档。浏览器抽样快照不用于地表拟合。</p>
+    <p v-if="!controller.offlineReady">请先导入 PCD/PCT 或结束完整点云归档。浏览器抽样快照不用于地表拟合。</p>
     <fieldset :disabled="!ready || cropActive">
       <label>修补方式<PlatformSelect v-model="method" label="地表修补方式" :options="[
         { value: 'fit', label: '实测平面拟合延展' }, { value: 'quad', label: '四角曲面补全' },

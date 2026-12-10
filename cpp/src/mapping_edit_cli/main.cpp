@@ -1,4 +1,4 @@
-// 功能说明：流式处理离线 PCD 原始点，按相机视锥输出完整可见点或受限预览。
+// 功能说明：流式处理离线 PCD 原始点，支持完整输出、旧版视锥查询和点云编辑。
 #include "ros_tool_suite/mapping/pcd_reader.hpp"
 #include "neighborhood.hpp"
 
@@ -52,6 +52,7 @@ struct Args {
     std::size_t neighbors = 0;
     double radius = 0, near_share = 0.75, leaf = 0, sigma = 0;
     bool inside = true;
+    bool voxel_original = false;
     std::array<double, 3> camera{0, 0, 0}, min{0, 0, 0}, max{0, 0, 0};
     std::array<double, 16> matrix{};
     std::vector<std::array<double, 2>> polygon;
@@ -104,15 +105,17 @@ Args parse(int argc, char** argv) {
         else if (flag == "--max") args.max = fixed<3>(value);
         else if (flag == "--inside") args.inside = value == "1";
         else if (flag == "--leaf") args.leaf = fixed<1>(value)[0];
+        else if (flag == "--voxel-original") args.voxel_original = value == "1";
         else if (flag == "--matrix") args.matrix = fixed<16>(value);
         else if (flag == "--polygon") {
             std::stringstream stream(value); std::string vertex;
             while (std::getline(stream, vertex, ';')) args.polygon.push_back(fixed<2>(vertex));
         } else throw std::runtime_error("unknown argument: " + flag);
     }
-    if (args.input.empty() || args.output.empty() || (args.mode != "sample" && args.mode != "view" && args.mode != "filter" && args.mode != "repair")) throw std::runtime_error("invalid mode or path");
+    if (args.input.empty() || args.output.empty() || (args.mode != "sample" && args.mode != "view" && args.mode != "full" && args.mode != "display" && args.mode != "filter" && args.mode != "repair")) throw std::runtime_error("invalid mode or path");
     if ((args.mode == "sample" || args.mode == "view") && (args.budget < 1000 || args.budget > (args.mode == "view" ? 5000000U : 1000000U))) throw std::runtime_error("invalid display budget");
     if (args.mode == "sample" && (args.radius < 0 || args.near_share < 0 || args.near_share > 1)) throw std::runtime_error("invalid sample neighborhood");
+    if (args.mode == "display" && (args.leaf < .001 || args.leaf > 100)) throw std::runtime_error("invalid display voxel leaf");
     if (args.mode == "filter" && args.filter != "box" && args.filter != "screenPolygon" && args.filter != "voxel" && args.filter != "sor" && args.filter != "radius") throw std::runtime_error("unsupported large-cloud filter");
     if (args.filter == "voxel" && (args.leaf < .001 || args.leaf > 100)) throw std::runtime_error("invalid voxel leaf");
     if ((args.filter == "sor" || args.filter == "radius") && (args.neighbors < 1 || args.neighbors > 100)) throw std::runtime_error("invalid neighbor count");
@@ -173,16 +176,19 @@ void filter(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) 
                 if (!output) throw std::runtime_error("failed to write filtered PCD");
             });
     } else if (args.filter == "voxel") {
-        struct Cell { double x = 0, y = 0, z = 0; std::size_t n = 0; };
+        struct Cell { double x = 0, y = 0, z = 0; std::size_t n = 0; Point original{}; };
         std::unordered_map<VoxelKey, Cell, VoxelHash> cells;
         reader.for_each_xyz([&](float x, float y, float z) {
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
             const VoxelKey key{static_cast<std::int64_t>(std::floor(x / args.leaf)), static_cast<std::int64_t>(std::floor(y / args.leaf)), static_cast<std::int64_t>(std::floor(z / args.leaf))};
-            auto& cell = cells[key]; cell.x += x; cell.y += y; cell.z += z; ++cell.n;
+            auto& cell = cells[key];
+            if (cell.n == 0) cell.original = Point{x, y, z};
+            cell.x += x; cell.y += y; cell.z += z; ++cell.n;
             if (cells.size() > 4000000) throw std::runtime_error("voxel cells exceed memory guard; increase leaf or crop first");
         });
         for (const auto& [key, cell] : cells) {
-            const Point p{static_cast<float>(cell.x / cell.n), static_cast<float>(cell.y / cell.n), static_cast<float>(cell.z / cell.n)};
+            // PCT 栅格分类不能使用体素质心落格；仅该模式保留源点坐标。
+            const Point p = args.voxel_original ? cell.original : Point{static_cast<float>(cell.x / cell.n), static_cast<float>(cell.y / cell.n), static_cast<float>(cell.z / cell.n)};
             output.write(reinterpret_cast<const char*>(&p), sizeof(p)); bounds.add(p); ++count;
         }
     } else {
@@ -264,6 +270,48 @@ void view(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) {
     if (!output) throw std::runtime_error("failed to write view output");
     report(total, bounds, ",\"visible_count\":" + std::to_string(visible_count) + ",\"over_budget\":" + (visible_count > args.budget ? "true" : "false"));
 }
+/** 完整预览直接流式写盘，不按相机位置或点数上限截取原始点。 */
+void full(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) {
+    std::ofstream output(args.output, std::ios::binary);
+    if (!output) throw std::runtime_error("failed to create full point cloud output");
+    Bounds bounds;
+    std::size_t count = 0;
+    reader.for_each_xyz([&](float x, float y, float z) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+        const Point point{x, y, z};
+        output.write(reinterpret_cast<const char*>(&point), sizeof(point));
+        if (!output) throw std::runtime_error("failed to write full point cloud output; check free disk space");
+        bounds.add(point);
+        ++count;
+    });
+    output.close();
+    if (!output) throw std::runtime_error("failed to finish full point cloud output; check free disk space");
+    report(count, bounds);
+}
+/** 每格保留第一个真实 XYZ 点；只减少显示传输，不改变原始 PCD 或编辑输入。 */
+void display(const Args& args, const ros_tool_suite::mapping::PCDReader& reader) {
+    std::ofstream output(args.output, std::ios::binary);
+    if (!output) throw std::runtime_error("failed to create display point cloud output");
+    std::unordered_set<VoxelKey, VoxelHash> seen;
+    Bounds bounds;
+    std::size_t count = 0, shown = 0;
+    reader.for_each_xyz([&](float x, float y, float z) {
+        if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+        const Point point{x, y, z};
+        ++count;
+        bounds.add(point);
+        const VoxelKey key{static_cast<std::int64_t>(std::floor(x / args.leaf)),
+                           static_cast<std::int64_t>(std::floor(y / args.leaf)),
+                           static_cast<std::int64_t>(std::floor(z / args.leaf))};
+        if (!seen.insert(key).second) return;
+        output.write(reinterpret_cast<const char*>(&point), sizeof(point));
+        if (!output) throw std::runtime_error("failed to write display point cloud output; check free disk space");
+        ++shown;
+    });
+    output.close();
+    if (!output) throw std::runtime_error("failed to finish display point cloud output; check free disk space");
+    report(count, bounds, ",\"display_count\":" + std::to_string(shown));
+}
 }
 int main(int argc, char** argv) {
     try {
@@ -272,6 +320,8 @@ int main(int argc, char** argv) {
         reader.read_header();
         if (args.mode == "sample") sample(args, reader);
         else if (args.mode == "view") view(args, reader);
+        else if (args.mode == "full") full(args, reader);
+        else if (args.mode == "display") display(args, reader);
         else if (args.mode == "repair") repair_surface(args, reader);
         else filter(args, reader);
         return 0;

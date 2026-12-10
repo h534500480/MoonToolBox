@@ -1,6 +1,7 @@
 // 功能说明：平台状态栏读取真实 ROS 遥测；断线或消息超时显示未知，避免沿用演示数值。
 import { computed, onBeforeUnmount, ref, watch, type Ref } from "vue";
 import { createSharedRosLiveAdapter } from "../lib/ros/liveAdapter";
+import { navigationRosSource } from "../lib/ros/navigationSource";
 
 /** 与现有适配器共享连接；只订阅小消息，LiDAR 状态从主显示项获得。 */
 export function usePlatformTelemetry(
@@ -14,18 +15,16 @@ export function usePlatformTelemetry(
     speedAt = 0;
   const timer = window.setInterval(() => (now.value = Date.now()), 1000);
   const stop = watch(
-    () => [enabled.value, values.ros_bridge_url, values.ros_provider],
+    () => [enabled.value, navigationRosSource(values).sharedKey],
     (_, __, cleanup) => {
       battery.value = null;
       speed.value = null;
-      if (!enabled.value || !values.ros_bridge_url) return;
+      const config = navigationRosSource(values);
+      if (!enabled.value || !config.url) return;
       let disposed = false;
       const adapter = createSharedRosLiveAdapter({
-        provider: values.ros_provider || "rosbridge",
-        url: values.ros_bridge_url,
-        timeoutMs: Number(values.timeout_ms) || 8000,
+        ...config,
         adapterName: "平台状态栏",
-        sharedKey: `ros-nav-test:${values.ros_provider || "rosbridge"}:${values.ros_bridge_url}:${Math.max(8000, Number(values.timeout_ms) || 8000)}`,
         autoReconnect: true,
       });
       cleanup(() => {

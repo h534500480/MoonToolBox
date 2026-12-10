@@ -28,7 +28,8 @@ export class Topic {
 }
 `);
 const source = (await readFile(new URL("../src/lib/ros/liveAdapter.ts", import.meta.url), "utf8"))
-  .replace('from "roslib"', `from '${fake}'`);
+  .replace('from "roslib"', `from '${fake}'`)
+  .replace('from "./gatewayLiveAdapter"', `from '${compile("export class GatewayLiveAdapter {}")}'`);
 const { createSharedRosLiveAdapter, getSharedRosSessionStats } = await import(compile(source));
 const config = { provider: "rosbridge", url: "ws://isolated", sharedKey: "lifecycle", autoReconnect: true };
 const first = createSharedRosLiveAdapter(config), second = createSharedRosLiveAdapter(config);

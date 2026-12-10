@@ -193,8 +193,24 @@ class PctMapPreview:
                             "z": ground, "body_z": ground + self.body_height, "layer": layer}
         return {"hit": False, "message": "视线未命中层析地表；仍可手动设置点位高度。"}
 
+    def query_ground_below(self, x: float, y: float, z: float) -> dict:
+        """从点击位置沿 map 负 Z 查询完整 pickle，返回不高于起点的最近地面。"""
+        if not np.isfinite([x, y, z]).all():
+            raise ValueError("PCT 向下查地面需要有限的 XYZ 坐标")
+        ix = int(np.rint((x - self.center[0]) / self.resolution)) + self.offset_x
+        iy = int(np.rint((y - self.center[1]) / self.resolution)) + self.offset_y
+        if not 0 <= ix < self.nx or not 0 <= iy < self.ny:
+            return {"hit": False, "message": "点击位置已超出 PCT 地图范围"}
+        heights = self.data[3, :, ix, iy]
+        # 只容忍 Float32 预览坐标误差，不按机高放宽，防止吸附到上方楼层。
+        candidates = np.flatnonzero(np.isfinite(heights) & (heights <= z + 1e-5))
+        if not len(candidates):
+            return {"hit": False, "message": "点击位置下方没有有效的 pickle 地面高度，请重新点选"}
+        layer = int(candidates[np.argmax(heights[candidates])])
+        return self.query_cell(x, y, layer)
+
     def query_cell(self, x: float, y: float, layer: int) -> dict:
-        """用前端可见样本确定的层索引查询全量栅格，避免隐藏层参与目标高度计算。"""
+        """按指定层查询全量栅格；供旧客户端及向下地面查询复用。"""
         if not np.isfinite([x, y]).all() or not 0 <= layer < self.layers:
             raise ValueError("PCT 格点坐标或层索引无效")
         ix = int(np.rint((x - self.center[0]) / self.resolution)) + self.offset_x

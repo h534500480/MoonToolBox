@@ -567,13 +567,13 @@ export async function raycastPctMap(session: string, origin: number[], direction
   return response.json();
 }
 
-/** 前端选中可见 PCT 样本后，按对应层从全量缓存取精确机体高度。 */
-export async function queryPctMapCell(session: string, x: number, y: number, layer: number): Promise<{
+/** 带 Z 时从可见样本向下查全量地面；不传 Z 保留旧的按层查格调用。 */
+export async function queryPctMapCell(session: string, x: number, y: number, layer: number, z?: number): Promise<{
   hit: boolean; x?: number; y?: number; z?: number; body_z?: number; layer?: number; message?: string;
 }> {
   const response = await fetch(`${API_BASE}/tools/ros_nav_test/pct-map/${session}/cell`, {
     method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ x, y, layer }),
+    body: JSON.stringify({ x, y, layer, z }),
   });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));

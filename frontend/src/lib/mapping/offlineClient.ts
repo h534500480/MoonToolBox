@@ -1,13 +1,13 @@
-// 功能说明：大 PCD 由本机后端保管，浏览器接收当前视锥内的完整点或过载告警。
+// 功能说明：大 PCD 由本机后端保管，离线编辑返回完整点云，实时预览仍可按预算抽样。
 import type { FilterSpec } from "./model";
 
-export interface OfflineDisplayQuery {
+export type OfflineDisplayQuery = { full: true } | { displayVoxel: number } | {
   budget: number;
   camera: [number, number, number];
   radius: number;
   nearShare: number;
   matrix?: number[];
-}
+};
 export interface OfflineSample {
   sessionId: string;
   points: Float32Array;
@@ -34,7 +34,9 @@ async function readSample(response: Response): Promise<OfflineSample> {
   const raw = response.headers.get("X-Mapping-Meta");
   if (!sessionId || !raw) throw Error("离线点云服务缺少会话元数据");
   const meta = JSON.parse(raw);
-  const buffer = await response.arrayBuffer();
+  let buffer: ArrayBuffer;
+  try { buffer = await response.arrayBuffer(); }
+  catch (error) { throw Error(`完整点云接收失败，请检查浏览器内存或连接：${(error as Error).message}`); }
   if (buffer.byteLength % 12) throw Error("预览点云长度无效");
   return {
     sessionId, points: new Float32Array(buffer, 0, buffer.byteLength / 4 - (meta.added_preview_count || 0) * 3),
@@ -46,9 +48,16 @@ async function readSample(response: Response): Promise<OfflineSample> {
 }
 
 export async function importOfflinePcd(file: File, signal: AbortSignal, display: OfflineDisplayQuery) {
-  return readSample(await fetch(`${endpoint}/import`, {
+  const response = await fetch(`${endpoint}/import`, {
     method: "POST", headers: { "Content-Type": "application/octet-stream", "X-Mapping-View": JSON.stringify(display) }, body: file, signal,
-  }));
+  });
+  try { return await readSample(response); }
+  catch (error) {
+    const sessionId = response.headers.get("X-Mapping-Session");
+    if (sessionId) await removeOfflinePcd(sessionId).catch(cleanupError =>
+      console.error(`完整点云接收失败后清理会话 ${sessionId} 失败`, cleanupError));
+    throw error;
+  }
 }
 export async function startLiveArchive(url: string, topic: string, frame: string, cloudMode: "scan" | "map"): Promise<string> {
   const response = await fetch(`${endpoint}/live`, {

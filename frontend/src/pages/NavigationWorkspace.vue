@@ -36,7 +36,9 @@ import NavigationTasks from "../components/NavigationTasks.vue";
 import CustomCommandPanel from "../components/CustomCommandPanel.vue";
 import PlatformSelect from "../components/PlatformSelect.vue";
 import { useCustomCommands } from "../composables/useCustomCommands";
-import { buildRosEndpoint, parseRosEndpoint } from "../lib/ros/endpointSettings";
+import { buildGatewayEndpoint, buildRosEndpoint, parseDeviceEndpoints, parseRosEndpoint } from "../lib/ros/endpointSettings";
+import { gatewayToken, rememberedGatewayToken, setGatewayToken, storeGatewayToken } from "../lib/ros/gatewayDiscovery";
+import { navigationRosSource } from "../lib/ros/navigationSource";
 import type { CustomCommand } from "../lib/customCommands";
 import MappingWorkspace from "../components/MappingWorkspace.vue";
 import type { RasterVisualState } from "../lib/mapping/rasterMap";
@@ -209,7 +211,6 @@ const {
   updateNavSidePanelConfig,
   updateNavFullPanelConfig,
 } = useNavigationController(props, emit);
-const mapping = reactive(useMapping(connectionEnabled, formValues));
 const rasterVisual = shallowRef<RasterVisualState>({ document: null, revision: 0, pixelRevision: 0, editing: false });
 const mappingPanel = ref<InstanceType<typeof MappingWorkspace>>();
 const workspaceElement = ref<HTMLElement>();
@@ -232,16 +233,70 @@ function handleMappingCrop(active: boolean, inside: boolean, pointMode = false, 
   mappingCropVertices.value = 0;
 }
 const rosConnectionReady = computed(() => connectionEnabled.value && rosDataSourceConfigLoaded.value);
-const rosEndpoint = ref(parseRosEndpoint(formValues.ros_bridge_url || ""));
-let locallyBuiltRosUrl = "";
-watch(rosEndpoint, parts => {
-  locallyBuiltRosUrl = buildRosEndpoint(parts);
-  formValues.ros_bridge_url = locallyBuiltRosUrl;
-}, { deep: true });
-watch(() => formValues.ros_bridge_url, value => {
-  if (value !== locallyBuiltRosUrl) rosEndpoint.value = parseRosEndpoint(value || "");
+const navRos = computed(() => navigationRosSource(formValues));
+const deviceEndpoints = ref(parseDeviceEndpoints(formValues.ros_bridge_url || "", formValues.ros_gateway_url || "", navRos.value.provider));
+let localBridgeUrl = "";
+let localGatewayUrl = "";
+
+// 配置保存仍用完整地址，以兼容旧版设置和建图、SSH 的读取入口。
+watch(() => [formValues.ros_bridge_url || "", formValues.ros_gateway_url || ""], ([bridge, gateway]) => {
+  if (bridge === localBridgeUrl && gateway === localGatewayUrl) return;
+  deviceEndpoints.value = parseDeviceEndpoints(bridge, gateway, navRos.value.provider);
+});
+watch(deviceEndpoints, ({ host, bridge, gateway }) => {
+  localBridgeUrl = buildRosEndpoint({ ...bridge, host });
+  localGatewayUrl = buildGatewayEndpoint({ ...gateway, host });
+  formValues.ros_bridge_url = localBridgeUrl;
+  formValues.ros_gateway_url = localGatewayUrl;
+}, { deep: true, immediate: true });
+
+const gatewayTokenInput = ref("");
+const rememberGatewayToken = ref(false);
+const gatewaySettingsError = ref("");
+watch(() => formValues.ros_gateway_url, (url) => {
+  gatewayTokenInput.value = gatewayToken(url || "");
+  rememberGatewayToken.value = Boolean(rememberedGatewayToken(url || ""));
+  gatewaySettingsError.value = "";
 }, { immediate: true });
+
+/** 忘记令牌时立即清除浏览器记录，当前连接仍可使用内存中的令牌。 */
+function persistGatewayToken() {
+  const url = formValues.ros_gateway_url;
+  if (!url) return;
+  try {
+    storeGatewayToken(url, rememberGatewayToken.value ? gatewayTokenInput.value : "");
+  } catch {
+    gatewaySettingsError.value = "浏览器无法更新已记住的 Gateway 令牌。";
+  }
+}
+
+function updateGatewayTokenPreference(remember: boolean) {
+  rememberGatewayToken.value = remember;
+  gatewaySettingsError.value = "";
+  persistGatewayToken();
+}
+
+/** 将当前令牌应用到选定网关，输入错误留在设置区内。 */
+function applyGatewaySettings() {
+  if (navRos.value.provider !== "gateway") return true;
+  try {
+    if (!gatewayTokenInput.value.trim()) throw new Error("请输入 ROS Gateway 访问令牌。");
+    setGatewayToken(navRos.value.url, gatewayTokenInput.value);
+    gatewaySettingsError.value = "";
+    if (rememberGatewayToken.value) persistGatewayToken();
+    return true;
+  } catch (error) {
+    gatewaySettingsError.value = (error as Error).message;
+    return false;
+  }
+}
+
+function inspectNavigationSource() {
+  if (applyGatewaySettings()) void inspectRosNavSource();
+}
+
 const customCommands = useCustomCommands(() => formValues.ros_bridge_url || "");
+const mapping = reactive(useMapping(connectionEnabled, formValues, () => customCommands.settings.value.accessToken));
 const pointActionExecutor: PointActionExecutor = {
   ready: customCommands.taskActionError,
   run: customCommands.runTaskAction,
@@ -427,6 +482,10 @@ function clearPctMap() {
 function updatePctMapLayers() { navViewerRef.value?.setPctMapLayers(pctMapVisible); }
 async function savePlatformSettings() {
   settingsSaveMessage.value = "正在保存页面配置…";
+  if (navRos.value.provider === "gateway" && rememberGatewayToken.value) {
+    gatewaySettingsError.value = "";
+    persistGatewayToken();
+  }
   try {
     await saveRosNavConfig();
     await customCommands.saveSettings();
@@ -582,6 +641,7 @@ function compactMessageType(type: string) {
   return type.split("/").slice(-1)[0] || type;
 }
 function connect() {
+  if (!applyGatewaySettings()) return;
   connectionEnabled.value = true;
   triggerRosReconnect();
   void refreshRosTopics();
@@ -636,10 +696,10 @@ function dropTopicFromPanel(topicKey: string) {
       <Nav3DViewer
         ref="navViewerRef"
         :connection-requested="connectionEnabled"
-        :provider="formValues.ros_provider || 'rosbridge'"
+        :provider="navRos.provider"
         :url="
           connectionEnabled && rosDataSourceConfigLoaded
-            ? formValues.ros_bridge_url || ''
+            ? navRos.url
             : ''
         "
         :timeout-ms="Number(normalizeRosBridgeTimeoutMs(formValues.timeout_ms))"
@@ -833,10 +893,10 @@ function dropTopicFromPanel(topicKey: string) {
       >
         <DemoDock v-if="platformState.demo" ref="demoDock" /><NavTopicPanelList
           v-if="!platformState.demo"
-          :provider="formValues.ros_provider || 'rosbridge'"
+          :provider="navRos.provider"
           :url="
             connectionEnabled && rosDataSourceConfigLoaded
-              ? formValues.ros_bridge_url || ''
+              ? navRos.url
               : ''
           "
           :timeout-ms="
@@ -1076,16 +1136,32 @@ function dropTopicFromPanel(topicKey: string) {
           </p>
         </section>
         <div class="settings-shared-host">
-          <label class="field">设备地址 / 主机名<input v-model.trim="rosEndpoint.host" class="text-field" placeholder="10.10.15.3" spellcheck="false" /></label>
-          <p class="feedback">ROS 接入与远程命令共用此地址，端口分别配置。当前 ROS 地址：{{ formValues.ros_bridge_url || '未配置' }}</p>
+          <label class="field">设备地址 / 主机名<input v-model.trim="deviceEndpoints.host" class="text-field" placeholder="10.10.15.2" spellcheck="false" /></label>
+          <p class="feedback">ROS Gateway、rosbridge 与 SSH 共用此地址，分别设置端口。</p>
         </div>
         <details
           :open="isDetailsOpen('settings-ros', true)"
           @toggle="onDetailsToggle('settings-ros', $event)"
         >
           <summary>ROS 接入</summary>
-          <label class="field">rosbridge 端口<input v-model.number="rosEndpoint.port" class="text-field" type="number" min="1" max="65535" /></label>
-          <label class="field">连接协议<PlatformSelect :model-value="rosEndpoint.secure" label="ROS 接入协议" :options="[{ value: false, label: 'ws' }, { value: true, label: 'wss' }]" @update:model-value="rosEndpoint.secure = $event === true" /></label>
+          <label class="field">定位与导航数据源
+            <PlatformSelect
+              :model-value="navRos.provider"
+              label="定位与导航数据源"
+              :options="[{ value: 'rosbridge', label: 'rosbridge' }, { value: 'gateway', label: 'ROS Gateway' }, { value: 'mock', label: '模拟数据' }]"
+              @update:model-value="formValues.ros_provider = String($event)"
+            />
+          </label>
+          <template v-if="navRos.provider === 'gateway'">
+            <label class="field">Gateway 管理端口<input v-model.number="deviceEndpoints.gateway.port" class="text-field" type="number" min="1" max="65535" /></label>
+            <label class="field">Gateway 管理协议<PlatformSelect :model-value="deviceEndpoints.gateway.secure" label="Gateway 管理协议" :options="[{ value: false, label: 'HTTP' }, { value: true, label: 'HTTPS' }]" @update:model-value="deviceEndpoints.gateway.secure = $event === true" /></label>
+            <p class="feedback">Gateway 管理地址 {{ navRos.url || '请填写设备地址和有效端口' }}</p>
+            <label class="field">Gateway 访问令牌<input v-model="gatewayTokenInput" class="text-field" type="password" autocomplete="off" /></label>
+            <label class="field"><span><input type="checkbox" :checked="rememberGatewayToken" @change="updateGatewayTokenPreference(($event.target as HTMLInputElement).checked)" /> 记住令牌（仅此浏览器）</span></label>
+            <p v-if="gatewaySettingsError" class="feedback" role="alert">{{ gatewaySettingsError }}</p>
+          </template>
+          <label class="field">rosbridge 端口<input v-model.number="deviceEndpoints.bridge.port" class="text-field" type="number" min="1" max="65535" /></label>
+          <label class="field">rosbridge 协议<PlatformSelect :model-value="deviceEndpoints.bridge.secure" label="rosbridge 协议" :options="[{ value: false, label: 'ws' }, { value: true, label: 'wss' }]" @update:model-value="deviceEndpoints.bridge.secure = $event === true" /></label>
           <label class="field"
             >机器人 TF 坐标系<input
               v-model="formValues.robot_tf_frame"
@@ -1095,7 +1171,7 @@ function dropTopicFromPanel(topicKey: string) {
           <div class="button-row">
             <button class="primary-btn" @click="connect">
               {{ platformState.connected ? "重新连接" : "连接 ROS" }}</button
-            ><button @click="inspectRosNavSource">检测接入</button
+            ><button @click="inspectNavigationSource">检测接入</button
             ><button @click="returnDemo">返回演示</button>
           </div>
           <p class="feedback">{{ rosSharedSessionStats.message }}</p>
@@ -1104,6 +1180,8 @@ function dropTopicFromPanel(topicKey: string) {
               (f) =>
                 !f.key.startsWith('offline_map') &&
                 f.key !== 'ros_bridge_url' &&
+                f.key !== 'ros_provider' &&
+                (f.key !== 'ros_api_service' || navRos.provider !== 'gateway') &&
                 f.key !== 'robot_tf_frame',
             )"
             :key="field.key"
@@ -1347,6 +1425,11 @@ function dropTopicFromPanel(topicKey: string) {
                   class="field-input color-input"
                   type="color"
                 />
+              </label>
+              <label class="nav-display-config-item">
+                <span class="kv-key">高度分层对比度（0～1.5）</span>
+                <input v-model="formValues.offline_map_layer_contrast" class="field-input"
+                  type="number" min="0" max="1.5" step="0.05" />
               </label>
               <label class="nav-display-config-item">
                 <span class="kv-key">占据网格颜色</span>
@@ -1984,10 +2067,10 @@ function dropTopicFromPanel(topicKey: string) {
 
             <NavTopicPanelList
               v-if="!platformState.demo"
-              :provider="formValues.ros_provider || 'rosbridge'"
+              :provider="navRos.provider"
               :url="
                 connectionEnabled && rosDataSourceConfigLoaded
-                  ? formValues.ros_bridge_url || ''
+                  ? navRos.url
                   : ''
               "
               :timeout-ms="
@@ -2611,9 +2694,9 @@ function dropTopicFromPanel(topicKey: string) {
                 }}</span>
               </div>
               <div class="kv-item">
-                <span class="kv-key">Bridge 地址</span>
+                <span class="kv-key">数据源地址</span>
                 <span class="kv-value">{{
-                  formValues.ros_bridge_url || "未配置"
+                  navRos.url || "未配置"
                 }}</span>
               </div>
               <div class="kv-item">

@@ -1,7 +1,7 @@
 // 功能说明：在后台线程累计地图、匹配扫描位姿、生成射线栅格，并维护可撤销的点云编辑历史。
 import { clipCloud, decodeCloud, filterCloud } from "./cloud";
 import { RayGrid } from "./grid";
-import { sampleCloud, type SampleConfig } from "./sample";
+import { displayVoxelPoints, sampleCloud, type SampleConfig } from "./sample";
 import {
   defaultMappingConfig,
   validateMappingConfig,
@@ -16,6 +16,8 @@ let frames = 0,
   limited = false;
 let frozen: Float32Array | null = null,
   preview: Float32Array | null = null;
+let importedCloud = false;
+let importedDisplayVoxel: number | null = null;
 let undo: Float32Array[] = [],
   redo: Float32Array[] = [];
 let poses: { time: number; origin: Vec3 }[] = [];
@@ -38,7 +40,7 @@ function snapshot() {
     type: "snapshot",
     snapshot: {
       points,
-      renderPoints: sampleCloud(points, display),
+      renderPoints: importedCloud ? (importedDisplayVoxel === null ? points : displayVoxelPoints(points, importedDisplayVoxel)) : sampleCloud(points, display),
       grid: config.grid.enabled ? grid.snapshot() : null,
       frames,
       unsynced,
@@ -88,6 +90,8 @@ self.onmessage = (event: MessageEvent) => {
       grid = new RayGrid(config.grid);
       frames = unsynced = 0;
       limited = false;
+      importedCloud = false;
+      importedDisplayVoxel = null;
       frozen = preview = null;
       undo = [];
       redo = [];
@@ -102,6 +106,11 @@ self.onmessage = (event: MessageEvent) => {
           !Number.isFinite(value.nearShare) || value.nearShare < 0 || value.nearShare > 1)
         throw Error("显示预算或视角参数无效");
       display = value;
+    } else if (m.type === "offlineDisplay") {
+      if (!importedCloud) throw Error("尚未导入浏览器点云");
+      if (m.voxel !== null && (!Number.isFinite(m.voxel) || m.voxel < .001 || m.voxel > 100))
+        throw Error("显示体素尺寸须为 0.001～100 m");
+      importedDisplayVoxel = m.voxel;
     } else if (m.type === "odom") {
       if (
         m.message.header?.frame_id?.replace(/^\//, "") !==
@@ -170,11 +179,14 @@ self.onmessage = (event: MessageEvent) => {
     } else if (m.type === "import") {
       if (
         m.points.length % 3 ||
-        m.points.length > 3000000 ||
         !m.points.every(Number.isFinite)
       )
-        throw Error("导入 XYZ 点云无效或超过 100 万点");
+        throw Error("导入 XYZ 点云无效");
       frozen = m.points;
+      importedCloud = true;
+      if (m.displayVoxel != null && (!Number.isFinite(m.displayVoxel) || m.displayVoxel < .001 || m.displayVoxel > 100))
+        throw Error("显示体素尺寸须为 0.001～100 m");
+      importedDisplayVoxel = m.displayVoxel ?? null;
       preview = null;
       undo = [];
       redo = [];

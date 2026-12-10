@@ -1,6 +1,7 @@
 // 功能说明：让导航适配器随平台 ROS 连接建立和释放，模式切换不重建执行器。
 import { onBeforeUnmount, ref, watch, type Ref } from "vue";
 import { createSharedRosLiveAdapter, type RosLiveAdapter } from "../lib/ros/liveAdapter";
+import { navigationRosSource } from "../lib/ros/navigationSource";
 import {
   RosNavigationTransport,
   type NavigationConnectionState,
@@ -72,9 +73,7 @@ export function useTaskNavigation(
   const stop = watch(
     () => [
       enabled.value,
-      values.ros_bridge_url,
-      values.ros_provider,
-      values.timeout_ms,
+      navigationRosSource(values).sharedKey,
     ],
     (_, __, cleanup) => {
       connectionGeneration++;
@@ -82,22 +81,19 @@ export function useTaskNavigation(
       currentAdapter = null;
       bodyHeight.value = null;
       bodyHeightSource.value = "";
-      const source = `${values.ros_provider || "rosbridge"}:${values.ros_bridge_url || ""}`;
+      const config = navigationRosSource(values);
+      const source = `${config.provider}:${config.url}`;
       if (
         !enabled.value ||
-        !values.ros_bridge_url ||
-        values.ros_provider === "mock"
+        !config.url ||
+        config.provider === "mock"
       ) {
         transport.bind(null, source);
         return;
       }
-      const timeoutMs = Math.max(8000, Number(values.timeout_ms) || 8000);
       let disposed = false;
       const adapter = createSharedRosLiveAdapter({
-        provider: values.ros_provider || "rosbridge",
-        url: values.ros_bridge_url,
-        timeoutMs,
-        sharedKey: `ros-nav-test:${source}:${timeoutMs}`,
+        ...config,
         adapterName: "导航任务",
         autoReconnect: true,
         onStatusChange: (snapshot) => {

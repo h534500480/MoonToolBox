@@ -45,6 +45,7 @@ const section = ref("source"),
   collapsed = ref(false),
   newConfirm = ref(false),
   fileInput = ref<HTMLInputElement>();
+const pctFileInput = ref<HTMLInputElement>();
 const cropInside = ref(true);
 const sections = [
   { id: "source", name: "接入与任务", icon: Radio },
@@ -123,6 +124,11 @@ async function loadFile(e: Event) {
   if (input.files?.[0]) await m.value.importPcd(input.files[0]);
   input.value = "";
 }
+async function loadPctFile(e: Event) {
+  const input = e.target as HTMLInputElement;
+  if (input.files?.[0]) await m.value.importPct(input.files[0]);
+  input.value = "";
+}
 </script>
 <template>
   <section v-show="active" class="mapping-workspace" aria-label="建图工作台">
@@ -158,7 +164,7 @@ async function loadFile(e: Event) {
                   ? m.totalPoints.toLocaleString()
                   : "0"
               }}
-              点 · 当前显示 {{ (((m.snapshot?.renderPoints || m.snapshot?.points)?.length || 0) / 3).toLocaleString() }} 点 · {{ m.snapshot?.frames || 0 }} 帧</span
+              点 · 当前显示 {{ (m.pctSession ? m.displayLoad.shown : ((m.snapshot?.renderPoints || m.snapshot?.points)?.length || 0) / 3).toLocaleString() }} 点 · {{ m.snapshot?.frames || 0 }} 帧</span
             >
           </div>
           <p>
@@ -251,8 +257,7 @@ async function loadFile(e: Event) {
             <p v-if="m.archiveWarning" role="alert">{{ m.archiveWarning }}</p>
           </details>
           <details>
-            <summary>导入离线点云</summary>
-            <label>单次视野点数保护上限<input v-model.number="m.display.budget" type="number" min="1000" max="5000000" step="1000" /></label>
+            <summary>导入离线点云 / PCT 层析</summary>
             <input
               ref="fileInput"
               type="file"
@@ -262,19 +267,21 @@ async function loadFile(e: Event) {
             /><button :disabled="locked || m.busy" @click="fileInput?.click()">
               选择 PCD
             </button>
+            <input ref="pctFileInput" type="file" accept=".pickle,.pkl" hidden @change="loadPctFile" />
+            <div class="triple" v-if="!m.hasSession">
+              <label>代价阈值<input v-model.number="m.pctImportThreshold" type="number" min="0.001" step="1" /></label>
+              <label>机体高度 m<input v-model.number="m.pctImportBodyHeight" type="number" min="0.001" step="0.05" /></label>
+            </div>
+            <button :disabled="locked || m.busy" @click="pctFileInput?.click()">选择 PCT pickle</button>
             <button v-if="m.importing || m.imported" @click="m.reset(); fileInput && (fileInput.value = '')">
-              {{ m.importing ? '取消导入' : '清除离线点云' }}
+              {{ m.importing ? '取消导入' : '清除离线地图' }}
             </button>
-            <div v-if="m.offlineReady" class="mapping-display-loading">
-              <span>当前视野 {{ m.displayLoad.visibleCount.toLocaleString() }} 点 · 已显示 {{ m.displayLoad.shown.toLocaleString() }} 点</span>
-              <span>{{ m.displayLoad.paused ? '视野刷新已暂停，画面保留上一次加载结果' : m.displayLoad.scanning ? '正在扫描当前视野内的原始 PCD…' : '按相机视野完整加载，不自动降采样' }}</span>
-              <span v-if="m.displayLoad.overBudget" role="alert">当前视野超过 {{ m.displayLimit.toLocaleString() }} 点保护上限，未显示截断地图；请缩小视野或在确认设备性能后提高上限。</span>
-              <span v-else-if="m.displayLoad.visibleCount >= m.displayLimit * .8" role="alert">当前视野点数已接近保护上限，继续扩大视野可能导致渲染卡顿。</span>
-              <button v-if="m.displayLoad.paused" @click="m.resumeDisplayLoading">继续视野刷新</button>
-              <button v-else @click="m.pauseDisplayLoading">暂停视野刷新</button>
+            <div v-if="m.imported || m.offlineReady" class="mapping-display-loading">
+              <span>当前显示 {{ m.displayLoad.shown.toLocaleString() }} / 原始 {{ m.totalPoints.toLocaleString() }} 点</span>
+              <span>显示降采样不改变实际编辑和导出数据；移动相机不触发重新加载。</span>
             </div>
             <p>
-              大文件由本机 C++ 流式扫描，只返回当前视野内全部原始点；超上限会告警而不抽样。上限是用户设置的保护阈值，不能精确代表硬件能力。后端支持 ASCII、binary；binary_compressed 小文件可回退浏览器（100 MB / 100 万点）。仅保留 XYZ；后端临时文件请在用完后清除。
+              PCD 由本机 C++ 解析；PCT pickle 受限反序列化并完整保留五通道栅格，图层显示降采样仅影响预览。资源不足会报错，临时会话请及时清除。
             </p>
           </details>
           <div class="mapping-notices">
@@ -327,9 +334,21 @@ async function loadFile(e: Event) {
             /></label>
           </details>
           <details open>
-            <summary>离线点云视野加载</summary>
-            <label>单次视野点数保护上限<input v-model.number="m.display.budget" type="number" min="1000" max="5000000" step="1000" /></label>
-            <p>相机停止移动后，后端扫描完整 PCD 并返回视野内全部原始点，不改变密度。达到上限时不显示不完整视图；可缩小视野或自行提高阈值。暂停仅冻结自动视野刷新，不影响原始 PCD、滤波、修补或导出。</p>
+            <summary>离线点云显示</summary>
+            <label><span>仅显示降采样</span><input v-model="m.offlineDisplay.downsample" type="checkbox" /></label>
+            <label v-if="m.offlineDisplay.downsample">显示体素尺寸 m<input v-model.number="m.offlineDisplay.voxel" type="number" min="0.001" max="100" step="0.01" /></label>
+            <button v-if="m.imported || m.offlineReady" :disabled="m.busy || m.running" @click="m.applyOfflineDisplay">应用显示设置</button>
+            <p>每个体素保留一个真实原始点，仅用于主视图显示与拾取；滤波、裁剪、地表修补和导出始终处理后端完整点云。关闭后显示全部有效点，不设置最大点数。</p>
+          </details>
+          <details v-if="m.pctSession" open>
+            <summary>PCT 分类显示</summary>
+            <label v-for="category in ([
+              { key: 'ground', name: '普通地表' }, { key: 'blocked', name: '高代价区' },
+              { key: 'traversable', name: '可通行机体' }, { key: 'ceiling', name: '顶面' },
+            ] as const)" :key="category.key">
+              <span>{{ category.name }} · {{ m.pctTotals?.[category.key]?.toLocaleString() || 0 }} 点</span>
+              <input v-model="m.pctVisibility[category.key]" type="checkbox" />
+            </label>
           </details>
           <p>灰色为未知，绿色为已观测空闲，深色为障碍。大栅格只对主视图抽样，建图端保存的 PGM 保持原分辨率。切换定位/导航后恢复原有图层。</p>
           <div class="mapping-summary">
@@ -337,11 +356,20 @@ async function loadFile(e: Event) {
           </div>
         </template>
         <template v-if="section === 'edit'">
+          <details v-if="m.pctSession" open>
+            <summary>PCT 处理对象</summary>
+            <label>类别<PlatformSelect v-model="m.pctEditCategory" label="PCT 处理类别" :disabled="m.snapshot?.preview || m.busy"
+              :options="[
+                { value: 'ground', label: '普通地表' }, { value: 'blocked', label: '高代价区' },
+                { value: 'traversable', label: '可通行机体' }, { value: 'ceiling', label: '顶面' },
+              ]" /></label>
+            <p>每次按层分别处理选定类别的完整栅格，不混合不同层；其余类别保持原值。新增点落格后继承选定类别的代价语义，超出地图或撞入其他类别会拒绝预览。可通行机体由地表推导，删除该类点会将对应地表格标为不可通行。</p>
+          </details>
           <p>右侧“坐标裁剪”可按 X/Y/Z 隐藏点云。隐藏点不参与后续滤波、修补或主视图圈选，确认应用后仍保留原始点；重置裁剪即可重新显示。原始二维射线栅格不受影响。</p>
           <p>
             结束接收后编辑冻结快照。先预览，再应用；浏览器最多保留 8 步、后端大点云最多保留 3 步撤销。原始射线栅格独立保留。
           </p>
-          <p v-if="m.offlineReady">当前为完整点云编辑：显示预算不影响实际滤波、裁剪和导出。SOR / 半径滤波需为完整点云建立空间索引，处理时间与内存占用可能较高。</p>
+          <p v-if="m.offlineReady">当前为完整点云编辑：显示降采样不影响实际滤波、裁剪和导出。SOR / 半径滤波需为完整点云建立空间索引，处理时间与内存占用可能较高。</p>
           <div class="row">
             <button
               :disabled="!editable || !m.snapshot?.undo"
@@ -503,13 +531,14 @@ async function loadFile(e: Event) {
               <button
                 v-for="f in [
                   { key: 'pcd', label: '点云 PCD' },
+                  { key: 'pickle', label: '完整 PCT pickle' },
                   { key: 'pgm', label: '栅格 PGM' },
                   { key: 'yaml', label: '地图 YAML' },
                   { key: 'trajectory', label: '轨迹 CSV' },
                   { key: 'json', label: '任务记录 JSON' },
                 ] as const"
                 :key="f.key"
-                :disabled="!editable || m.snapshot?.preview || (m.config.gridSource === 'topic' && (f.key === 'pgm' || f.key === 'yaml'))"
+                :disabled="!editable || m.snapshot?.preview || (m.pctSession ? f.key !== 'pickle' : f.key === 'pickle') || (m.config.gridSource === 'topic' && (f.key === 'pgm' || f.key === 'yaml'))"
                 @click="m.exportFile(f.key)"
               >
                 {{ f.label }}
@@ -548,7 +577,7 @@ async function loadFile(e: Event) {
       </button>
     </div>
     <div v-if="cropActive || m.snapshot?.preview" class="mapping-crop-confirm glass-strong">
-      <span>{{ cropActive ? `${cropReferenceMode ? '点击实测点作为参考' : cropPointMode ? '点击可见点云选边界' : '单击画区域'} · ${cropVertices} 个点` : `预览 ${Math.floor((m.snapshot?.points.length || 0) / 3)} 点` }}</span>
+      <span>{{ cropActive ? `${cropReferenceMode ? '点击实测点作为参考' : cropPointMode ? '点击可见点云选边界' : '单击画区域'} · ${cropVertices} 个点` : `预览 ${m.pctSession ? m.displayLoad.shown : Math.floor((m.snapshot?.points.length || 0) / 3)} 点` }}</span>
       <button v-if="cropActive" :disabled="cropVertices === 0" @click="emit('cropUndo')">撤销上一点</button>
       <button v-if="cropActive" :disabled="cropVertices < (cropReferenceMode ? 1 : 3)" @click="emit('cropFinish')">{{ cropReferenceMode ? '完成选点' : '完成选区' }}</button>
       <button v-if="cropActive" @click="cancelSurfaceSelection(); emit('crop', false, cropInside)">取消选区</button>

@@ -268,6 +268,13 @@ export class NavigationRunner {
   /** 每次仅发送当前索引；接受响应不推进进度，等待终态反馈。 */
   private async dispatch() {
     if (this.disposed || !this.task) return;
+    const point = this.task.points[this.state.index];
+    // 轮次结算不依赖下一目标的派发门禁，避免最终到点后仍等待导航就绪。
+    if (!point) {
+      this.pendingDispatch = false;
+      this.completeCycle();
+      return;
+    }
     if (this.transport.deferUntilReady && !this.transport.available) {
       this.pendingDispatch = true;
       this.update({ status: "awaiting_ready", goalId: "", pointName: this.task.points[this.state.index]?.name || "",
@@ -275,11 +282,6 @@ export class NavigationRunner {
       return;
     }
     this.pendingDispatch = false;
-    const point = this.task.points[this.state.index];
-    if (!point) {
-      this.completeCycle();
-      return;
-    }
     this.succeeded = false;
     this.earlyFeedback = null;
     this.stopPointAction();
@@ -493,6 +495,9 @@ export class NavigationRunner {
       return;
     }
     this.succeeded = true;
+    // 同编号到点终态已消除临时阻塞或未知状态；保留人工暂停和取消中的队列意图。
+    if (["blocked", "unknown"].includes(this.state.status))
+      this.update({ status: "running" });
     const point = this.task?.points[this.state.index];
     this.pointActionPending = !!(point?.arrivalCommand?.trim() || (point?.waitAfterCommandSeconds ?? 0) > 0);
     if (this.pointActionPending) {

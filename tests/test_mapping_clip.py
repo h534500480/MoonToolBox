@@ -77,6 +77,28 @@ class MappingClipTest(unittest.TestCase):
         self.assertTrue(meta["over_budget"])
         self.assertEqual(raw, b"")
 
+    def test_full_query_ignores_legacy_display_budget(self):
+        points = [(i / 10000, 0, 0) for i in range(1500)]
+        write_cloud(self.session.current, points)
+        raw, meta = sample_session(self.session_id, {"full": True, "budget": 1})
+        self.assertEqual(meta["point_count"], len(points))
+        self.assertEqual(len(raw), len(points) * 12)
+        self.assertEqual(list(struct.iter_unpack("<fff", raw)), read_cloud(self.session.current))
+
+    def test_display_voxel_keeps_real_points_but_edits_full_source(self):
+        points = [(.01, 0, 0), (.02, 0, 0), (1, 0, 0), (1.01, 0, 0)]
+        write_cloud(self.session.current, points)
+        display = {"displayVoxel": .1}
+        raw, meta = sample_session(self.session_id, display)
+        self.assertEqual(meta["point_count"], 4)
+        self.assertEqual(meta["display_count"], 2)
+        self.assertEqual(list(struct.iter_unpack("<fff", raw)), read_cloud(self.session.current)[::2])
+        _, preview = preview_session(self.session_id, {"kind": "box", "min": [0, -1, -1],
+            "max": [.5, 1, 1], "inside": False}, display)
+        self.assertEqual(preview["point_count"], 2)
+        self.assertEqual(preview["display_count"], 1)
+        self.assertEqual(len(read_cloud(self.session.current)), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

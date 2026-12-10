@@ -18,7 +18,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Mapping-Session", "X-Mapping-Meta", "X-Mapping-Live"],
+    expose_headers=["X-Mapping-Session", "X-Mapping-Meta", "X-Mapping-Live", "X-PCT-Edit-Session", "X-PCT-Edit-Meta"],
 )
 
 app.include_router(router, prefix="/api")

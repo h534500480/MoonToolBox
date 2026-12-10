@@ -50,10 +50,13 @@ import {
   listRosRuntimeParamsDirect,
   listRosTopicsDirect,
 } from "../lib/ros/directRosClient";
+import { discoverGatewayTopics } from "../lib/ros/gatewayDiscovery";
+import { navigationRosSource } from "../lib/ros/navigationSource";
 import {
   createRosLiveAdapter,
   createSharedRosLiveAdapter,
   getSharedRosSessionStats,
+  reconnectSharedRosSession,
   type RosSubscriptionOptions,
   type SharedRosSessionStats,
 } from "../lib/ros/liveAdapter";
@@ -103,6 +106,7 @@ interface Nav3DViewerComponentExpose extends TaskScene {
     displayMode?: OfflineMapDisplayMode;
     pointSize?: number;
     pointColor?: string;
+    layerContrast?: number;
     voxelColor?: string;
   }) => void;
   attachInitialPosePointCloud: (payload: {
@@ -765,15 +769,14 @@ export function useNavigationController(
   watch(
     () => [
       props.tool.key,
-      formValues.ros_provider,
-      formValues.ros_bridge_url,
-      formValues.timeout_ms,
+      navigationRosSource(formValues).sharedKey,
     ],
     () => {
       disconnectNavControlAdapter();
       if (props.tool.key !== "ros_nav_test") {
         return;
       }
+      rosTopicOptions.value = navigationRosSource(formValues).provider === "gateway" ? [] : defaultNavTopicOptions;
       refreshRosSharedStats();
       void reconnectNavDelayPanel();
     },
@@ -932,12 +935,18 @@ export function useNavigationController(
   function triggerRosReconnect() {
     rosReconnectToken.value += 1;
     appendRosRuntimeLog("warning", "测试工作台: 手动触发 ROS 重连。");
+    const source = navigationRosSource(formValues);
+    if (source.provider === "gateway") {
+      void reconnectSharedRosSession(source.sharedKey)?.catch((error: Error) => {
+        appendRosRuntimeLog("error", `网关重连失败：${error.message}`);
+      });
+    }
     refreshRosSharedStats();
     void reconnectNavDelayPanel();
     void loadRosRuntimeParamsPanel();
   }
   function buildRosSharedSessionKey() {
-    return `ros-nav-test:${formValues.ros_provider || "rosbridge"}:${formValues.ros_bridge_url || ""}:${normalizeRosBridgeTimeoutMs(formValues.timeout_ms)}`;
+    return navigationRosSource(formValues).sharedKey;
   }
   function disconnectNavControlAdapter() {
     navControlAdapter?.disconnect();
@@ -945,12 +954,12 @@ export function useNavigationController(
   }
   async function ensureNavControlAdapterConnected() {
     if (!connectionEnabled.value) throw new Error("请先在平台设置中连接 ROS。");
+    const source = navigationRosSource(formValues);
     if (!navControlAdapter) {
       navControlAdapter = createSharedRosLiveAdapter({
-        ...buildRosLiveConfig(),
+        ...source,
         adapterName: "导航控制下发",
-        autoReconnect: false,
-        sharedKey: buildRosSharedSessionKey(),
+        autoReconnect: source.provider === "gateway",
         onError: (event) => {
           appendRosRuntimeLog(
             event.recoverable ? "warning" : "error",
@@ -963,8 +972,14 @@ export function useNavigationController(
     if (snapshot.connected) {
       return navControlAdapter;
     }
+    if (source.provider === "gateway") {
+      const adapter = navControlAdapter;
+      await adapter.connect();
+      if (adapter !== navControlAdapter) throw new Error("ROS 数据源已切换。");
+      return adapter;
+    }
     await navControlAdapter.requestReconnect(
-      "导航控制下发前确认 rosbridge 连接",
+      "导航控制下发前确认 ROS 连接",
     );
     return navControlAdapter;
   }
@@ -1508,8 +1523,9 @@ export function useNavigationController(
       refreshRosSharedStats();
       return;
     }
-    if (!formValues.ros_bridge_url && formValues.ros_provider !== "mock") {
-      navDelayMessage.value = "未配置 rosbridge 地址，链路延迟窗口未启动。";
+    const source = navigationRosSource(formValues);
+    if (!source.url && source.provider !== "mock") {
+      navDelayMessage.value = "未配置 ROS 数据源地址，链路延迟窗口未启动。";
       return;
     }
     navDelayMessage.value = "链路延迟窗口连接中...";
@@ -1520,13 +1536,10 @@ export function useNavigationController(
       return;
     }
     navDelayAdapter = createSharedRosLiveAdapter({
-      provider: formValues.ros_provider || "rosbridge",
-      url: formValues.ros_bridge_url || "",
-      timeoutMs: Number(normalizeRosBridgeTimeoutMs(formValues.timeout_ms)),
+      ...source,
       autoReconnect: true,
       reconnectBaseDelayMs: 3000,
       reconnectMaxDelayMs: 30000,
-      sharedKey: buildRosSharedSessionKey(),
       adapterName: "链路延迟窗口",
       onStatusChange: (snapshot) => {
         if (controllerDisposed || generation !== delayConnectionGeneration) return;
@@ -1714,6 +1727,7 @@ export function useNavigationController(
       provider: (formValues.ros_provider || "rosbridge").trim() || "rosbridge",
       options: {
         url: (formValues.ros_bridge_url || "").trim(),
+        gateway_url: (formValues.ros_gateway_url || "").trim(),
         rosapi_service: (
           formValues.ros_api_service || "/rosapi/topics_and_raw_types"
         ).trim(),
@@ -1725,6 +1739,7 @@ export function useNavigationController(
           formValues.offline_map_point_color,
           "#d7dee8",
         ),
+        offline_map_layer_contrast: String(normalizedOfflineMapLayerContrast()),
         offline_map_voxel_color: normalizedOfflineMapColor(
           formValues.offline_map_voxel_color,
           "#a79d86",
@@ -1759,16 +1774,20 @@ export function useNavigationController(
     );
   }
   function applyRosDataSourceConfig(config: RosDataSourceConfig) {
+    let pageGatewayUrl = "";
     try {
       const values = JSON.parse(config.options.page_values_json || "{}");
-      if (values && typeof values === "object" && !Array.isArray(values))
+      if (values && typeof values === "object" && !Array.isArray(values)) {
         for (const [key, value] of Object.entries(values))
           if (typeof value === "string") formValues[key] = value;
+        if (typeof values.ros_gateway_url === "string") pageGatewayUrl = values.ros_gateway_url;
+      }
     } catch (error) { console.warn("无法恢复页面设置", error); }
     formValues.ros_provider =
       config.provider || formValues.ros_provider || "rosbridge";
     formValues.ros_bridge_url =
       config.options.url || formValues.ros_bridge_url || "";
+    formValues.ros_gateway_url = config.options.gateway_url ?? pageGatewayUrl;
     formValues.ros_api_service =
       config.options.rosapi_service ||
       formValues.ros_api_service ||
@@ -1791,6 +1810,9 @@ export function useNavigationController(
       config.options.offline_map_point_color || formValues.offline_map_point_color,
       "#d7dee8",
     );
+    formValues.offline_map_layer_contrast = String(normalizedOfflineMapLayerContrast(
+      config.options.offline_map_layer_contrast || formValues.offline_map_layer_contrast,
+    ));
     formValues.offline_map_voxel_color = normalizedOfflineMapColor(
       config.options.offline_map_voxel_color || formValues.offline_map_voxel_color,
       "#a79d86",
@@ -2236,13 +2258,39 @@ export function useNavigationController(
     catch (error) { console.warn("无法标记当前标签页的 ROS 配置恢复", error); }
   }
   async function inspectRosNavSource() {
+    const source = navigationRosSource(formValues);
     rosInspectLoading.value = true;
     rosInspectResult.value = null;
     try {
+      if (source.provider === "gateway") {
+        const topics = await discoverGatewayTopics(source.url, source.timeoutMs);
+        if (controllerDisposed || source.sharedKey !== buildRosSharedSessionKey()) return;
+        rosInspectResult.value = {
+          provider: "gateway",
+          status: topics.status,
+          message: `网关管理接口可用。${topics.message}`,
+          capabilities: ["ROS Gateway v1 / CDR"],
+          detected_hints: ["实时连接状态请查看 ROS 接入面板。"],
+          topics_count: topics.topics.length,
+        };
+        return;
+      }
       rosInspectResult.value = await inspectRosDataSource(
         buildRosDataSourceConfig(),
       );
     } catch (error) {
+      if (controllerDisposed || source.sharedKey !== buildRosSharedSessionKey()) return;
+      if (source.provider === "gateway") {
+        rosInspectResult.value = {
+          provider: "gateway",
+          status: "error",
+          message: (error as Error).message,
+          capabilities: [],
+          detected_hints: [],
+          topics_count: 0,
+        };
+        return;
+      }
       try {
         rosInspectResult.value = await inspectRosDataSourceDirect(
           buildRosDataSourceConfig(),
@@ -2273,8 +2321,16 @@ export function useNavigationController(
     }
   }
   async function refreshRosTopics() {
+    const source = navigationRosSource(formValues);
     rosTopicsLoading.value = true;
     try {
+      if (source.provider === "gateway") {
+        const response = await discoverGatewayTopics(source.url, source.timeoutMs);
+        if (controllerDisposed || source.sharedKey !== buildRosSharedSessionKey()) return;
+        rosTopicsMessage.value = response.message;
+        rosTopicOptions.value = response.topics.map(mapTopicItemToOption);
+        return;
+      }
       let response;
       try {
         response = await fetchRosTopics(buildRosDataSourceConfig());
@@ -2291,6 +2347,7 @@ export function useNavigationController(
           `后端话题接口不可用，已改用前端直连 rosapi: ${(error as Error).message}`,
         );
       }
+      if (controllerDisposed || source.sharedKey !== buildRosSharedSessionKey()) return;
       rosTopicsMessage.value = response.message;
       rosTopicOptions.value =
         response.topics.length > 0
@@ -2299,8 +2356,9 @@ export function useNavigationController(
       ensureMapMainDisplay();
       ensureRobotTfMainDisplay();
     } catch (error) {
+      if (controllerDisposed || source.sharedKey !== buildRosSharedSessionKey()) return;
       rosTopicsMessage.value = `读取 topic 失败: ${(error as Error).message}`;
-      rosTopicOptions.value = defaultNavTopicOptions;
+      rosTopicOptions.value = source.provider === "gateway" ? [] : defaultNavTopicOptions;
       ensureMapMainDisplay();
     } finally {
       rosTopicsLoading.value = false;
@@ -2308,6 +2366,11 @@ export function useNavigationController(
   }
   async function loadRosRuntimeParamsPanel() {
     if (props.tool.key !== "ros_nav_test") {
+      return;
+    }
+    if (navigationRosSource(formValues).provider === "gateway") {
+      rosRuntimeParams.value = null;
+      rosRuntimeParamsMessage.value = "Gateway 模式下，导航直接读取已登记的 PCT 参数服务。全量参数面板需另行接入。";
       return;
     }
     rosRuntimeParamsLoading.value = true;
@@ -2388,11 +2451,8 @@ export function useNavigationController(
     );
   }
   function buildRosLiveConfig() {
-    return {
-      provider: (formValues.ros_provider || "rosbridge").trim() || "rosbridge",
-      url: (formValues.ros_bridge_url || "").trim(),
-      timeoutMs: Number(normalizeRosBridgeTimeoutMs(formValues.timeout_ms)),
-    };
+    const { provider, url, timeoutMs } = navigationRosSource(formValues);
+    return { provider, url, timeoutMs };
   }
   function eulerToQuaternion(roll: number, pitch: number, yaw: number) {
     const halfRoll = roll / 2;
@@ -2417,7 +2477,7 @@ export function useNavigationController(
     message: Record<string, unknown>,
   ) {
     const adapter = await ensureNavControlAdapterConnected();
-    adapter.publish(topicName, messageType, message);
+    await adapter.publish(topicName, messageType, message);
     appendRosRuntimeLog("info", `消息下发成功: ${topicName} (${messageType})`);
   }
   async function callRosService(
@@ -2425,7 +2485,8 @@ export function useNavigationController(
     serviceType: string,
     args: Record<string, unknown>,
   ) {
-    const adapter = createRosLiveAdapter({
+    const shared = navigationRosSource(formValues).provider === "gateway";
+    const adapter = shared ? await ensureNavControlAdapterConnected() : createRosLiveAdapter({
       ...buildRosLiveConfig(),
       adapterName: `调用 ${serviceName}`,
       autoReconnect: false,
@@ -2437,7 +2498,7 @@ export function useNavigationController(
       },
     });
     try {
-      await adapter.connect();
+      if (!shared) await adapter.connect();
       const response = await adapter.callService(
         serviceName,
         serviceType,
@@ -2449,7 +2510,7 @@ export function useNavigationController(
       );
       return response;
     } finally {
-      adapter.disconnect();
+      if (!shared) adapter.disconnect();
     }
   }
   function nextRequestPlanId() {
@@ -2602,6 +2663,10 @@ export function useNavigationController(
     const parsed = Number(value || "0.06");
     return Math.min(1, Math.max(0.005, Number.isFinite(parsed) ? parsed : 0.06));
   }
+  function normalizedOfflineMapLayerContrast(value = formValues.offline_map_layer_contrast) {
+    const parsed = Number(value || "0.45");
+    return Math.min(1.5, Math.max(0, Number.isFinite(parsed) ? parsed : 0.45));
+  }
   function normalizedOfflineMapColor(value: string | undefined, fallback: string) {
     const candidate = (value || "").trim();
     return /^#[0-9a-fA-F]{6}$/.test(candidate) ? candidate : fallback;
@@ -2612,6 +2677,7 @@ export function useNavigationController(
       displayMode: normalizedOfflineMapDisplayMode(),
       pointSize: normalizedOfflineMapPointSize(),
       pointColor: normalizedOfflineMapColor(formValues.offline_map_point_color, "#d7dee8"),
+      layerContrast: normalizedOfflineMapLayerContrast(),
       voxelColor: normalizedOfflineMapColor(formValues.offline_map_voxel_color, "#a79d86"),
     });
   }
@@ -3574,6 +3640,7 @@ export function useNavigationController(
     () => [
       formValues.offline_map_point_size,
       formValues.offline_map_point_color,
+      formValues.offline_map_layer_contrast,
       formValues.offline_map_voxel_color,
     ],
     () => updateOfflineMapVisualSettings(),

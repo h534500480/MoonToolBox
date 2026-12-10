@@ -122,6 +122,13 @@ export interface MappingSnapshot {
 }
 export interface RepairDraft { corners: number[][]; exclusions: number[][][]; height: number; method: "fit" | "quad" }
 export interface MappingVisual {
+  pctLayers?: Record<"ground" | "blocked" | "traversable" | "ceiling", Float32Array> | null;
+  pctCosts?: Record<"ground" | "blocked" | "traversable" | "ceiling", Float32Array> | null;
+  pctLayerIds?: Record<"ground" | "blocked" | "traversable" | "ceiling", Uint32Array> | null;
+  pctVisibility?: Record<"ground" | "blocked" | "traversable" | "ceiling", boolean>;
+  pctEditCategory?: "ground" | "blocked" | "traversable" | "ceiling";
+  pctCostThreshold?: number;
+  offlineHeightGradient?: boolean;
   repairDraft?: RepairDraft | null;
   clipBounds?: MappingClipBounds | null;
   snapshot: MappingSnapshot | null;

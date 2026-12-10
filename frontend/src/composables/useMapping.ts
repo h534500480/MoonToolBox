@@ -35,11 +35,15 @@ import {
   previewOfflinePcd, removeOfflinePcd, sampleOfflinePcd, startLiveArchive,
   stopLiveArchive, type OfflineDisplayQuery, type OfflineSample,
 } from "../lib/mapping/offlineClient";
+import { editMappingPct, importMappingPct, mappingPctDownloadUrl, previewMappingPct,
+  removeMappingPct, sampleMappingPct, PCT_CATEGORIES, type PctCategory, type PctEditSample,
+} from "../lib/mapping/pctClient";
 
 /** 所有订阅从显式开始建立；退出工作模式仅隐藏图层，结束接收后才允许编辑快照。 */
 export function useMapping(
   enabled: Ref<boolean>,
   values: Record<string, string>,
+  pctAccessToken: () => string = () => "",
 ) {
   const config = reactive<MappingConfig>(structuredClone(defaultMappingConfig));
   const message = ref(
@@ -85,14 +89,29 @@ export function useMapping(
     color: "#587f78",
   });
   const display = reactive({ budget: 300000, adaptive: true, nearRadiusFactor: 1.5, nearShare: .75 });
-  const displayLimit = computed(() => Math.min(5000000, Math.max(1000, Math.round(Number(display.budget) || 300000))));
-  const displayLoad = reactive({ paused: false, scanning: false, shown: 0, visibleCount: 0, overBudget: false });
+  const offlineDisplay = reactive({ downsample: false, voxel: 0.05 });
+  const displayLoad = reactive({ shown: 0 });
+  const pctSession = ref("");
+  const pctImportThreshold = ref(20);
+  const pctImportBodyHeight = ref(0.5);
+  const pctLayerCount = ref(0);
+  const pctCostThreshold = ref(20);
+  const pctLayers = shallowRef<PctEditSample["layers"] | null>(null);
+  const pctCosts = shallowRef<PctEditSample["costs"] | null>(null);
+  const pctLayerIds = shallowRef<PctEditSample["layerIds"] | null>(null);
+  const pctTotals = ref<PctEditSample["totals"] | null>(null);
+  const pctVisibility = reactive<Record<PctCategory, boolean>>({ ground: true, blocked: true, traversable: true, ceiling: false });
+  const pctEditCategory = ref<PctCategory>("ground");
   const archiveRealtime = ref(true);
   try {
     const saved = JSON.parse(localStorage.getItem("ros-platform.mapping-display.v1") || "null");
     if (saved && Number.isInteger(saved.budget) && saved.budget >= 1000 && saved.budget <= 5000000 &&
       typeof saved.adaptive === "boolean" && Number.isFinite(saved.nearRadiusFactor) && saved.nearRadiusFactor >= .1 && saved.nearRadiusFactor <= 10 &&
       Number.isFinite(saved.nearShare) && saved.nearShare >= 0 && saved.nearShare <= 1) Object.assign(display, saved);
+    const savedOffline = JSON.parse(localStorage.getItem("ros-platform.mapping-offline-display.v1") || "null");
+    if (savedOffline && typeof savedOffline.downsample === "boolean" &&
+      Number.isFinite(savedOffline.voxel) && savedOffline.voxel >= .001 && savedOffline.voxel <= 100)
+      Object.assign(offlineDisplay, savedOffline);
     archiveRealtime.value = localStorage.getItem("ros-platform.mapping-archive.v1") !== "false";
   } catch { /* 配置损坏时使用安全默认值。 */ }
   const offlineSession = ref("");
@@ -130,15 +149,10 @@ export function useMapping(
   }
   const originalPoints = ref(0);
   const archiveWarning = ref("");
-  const totalPoints = computed(() => offlineSession.value && originalPoints.value ? originalPoints.value : (snapshot.value?.points.length || 0) / 3);
+  const totalPoints = computed(() => (offlineSession.value || pctSession.value) && originalPoints.value ? originalPoints.value : (snapshot.value?.points.length || 0) / 3);
   let cameraPosition: [number, number, number] = [0, 0, 0];
   let cameraDistance = 0;
-  let cameraMatrix: number[] | null = null;
-  let sampleTimer: number | undefined;
   let liveDisplayTimer: number | undefined;
-  let resampling = false;
-  let resamplePending = false;
-  let sampleRevision = 0;
   const offlineReady = ref(false);
   let importAbort: AbortController | null = null;
   let liveStatusPending = false;
@@ -152,22 +166,52 @@ export function useMapping(
       nearShare: Math.min(1, Math.max(0, Number(display.nearShare) || 0)),
     };
   }
-  /** 离线会话使用视锥精确查询；实时预览仍沿用轻量采样配置。 */
+  /** 降采样只改变显示传输；编辑与导出仍基于后端完整阶段文件。 */
   function offlineDisplayQuery(): OfflineDisplayQuery {
-    return { ...displayQuery(), budget: displayLimit.value, ...(cameraMatrix ? { matrix: cameraMatrix } : {}) };
+    if (!offlineDisplay.downsample) return { full: true };
+    const voxel = Number(offlineDisplay.voxel);
+    if (!Number.isFinite(voxel) || voxel < .001 || voxel > 100)
+      throw Error("显示体素尺寸须为 0.001～100 m");
+    return { displayVoxel: voxel };
   }
-  function pauseDisplayLoading() { displayLoad.paused = true; sampleRevision++; clearTimeout(sampleTimer); }
-  function resumeDisplayLoading() {
-    displayLoad.paused = false;
-    scheduleSample();
+  async function applyOfflineDisplay() {
+    if ((!imported.value && !offlineReady.value) || running.value || busy.value) return;
+    let query: OfflineDisplayQuery;
+    try { query = offlineDisplayQuery(); }
+    catch (error) { message.value = (error as Error).message; return; }
+    if (pctSession.value) {
+      const id = pctSession.value;
+      try {
+        busy.value = true;
+        message.value = "正在从完整 PCT 栅格重新生成分类显示点…";
+        acceptPctSample(await sampleMappingPct(id, query, pctAccessToken()));
+        message.value = "PCT 显示已更新；原始五通道栅格和编辑数据未降采样。";
+      } catch (error) { message.value = `PCT 显示设置失败：${(error as Error).message}`; }
+      finally { busy.value = false; }
+      return;
+    }
+    if (!offlineReady.value || !offlineSession.value) {
+      command("offlineDisplay", { voxel: "displayVoxel" in query ? query.displayVoxel : null });
+      message.value = "正在更新浏览器点云显示；编辑源数据不变。";
+      return;
+    }
+    const id = offlineSession.value;
+    try {
+      busy.value = true;
+      message.value = "正在从完整 PCD 重新生成显示点云…";
+      const sample = await sampleOfflinePcd(id, query);
+      if (id !== offlineSession.value) return;
+      acceptOfflineSample(sample);
+      message.value = `显示 ${displayLoad.shown.toLocaleString()} / 原始 ${sample.totalPoints.toLocaleString()} 点；编辑和导出仍使用完整点云。`;
+    } catch (error) {
+      if (id === offlineSession.value) message.value = `显示设置应用失败：${(error as Error).message}`;
+    } finally { busy.value = false; }
   }
   function acceptOfflineSample(sample: OfflineSample) {
     if (sample.sessionId !== offlineSession.value) return;
     originalPoints.value = sample.totalPoints;
     const previous = snapshot.value;
-    displayLoad.visibleCount = sample.visibleCount ?? sample.points.length / 3;
-    displayLoad.overBudget = !!sample.overBudget;
-    displayLoad.shown = sample.overBudget ? 0 : sample.points.length / 3;
+    displayLoad.shown = sample.points.length / 3;
     snapshot.value = {
       points: sample.points, renderPoints: sample.points, repairPoints: sample.repairPoints, bounds: sample.bounds, grid: previous?.grid || null, frames: previous?.frames || 0,
       unsynced: previous?.unsynced || 0, clipped: previous?.clipped || 0,
@@ -175,47 +219,47 @@ export function useMapping(
     };
     initializeClip(sample.points, sample.bounds);
   }
-  /** 相机停止变化后才扫描原始 PCD；超预算由服务端拒绝返回截断点云。 */
-  function scheduleSample() {
-    clearTimeout(sampleTimer);
-    if (!offlineReady.value || !offlineSession.value || displayLoad.paused) return;
-    sampleTimer = window.setTimeout(async () => {
-      if (busy.value || resampling) { resamplePending = true; return; }
-      const id = offlineSession.value;
-      const revision = sampleRevision;
-      resampling = true;
-      displayLoad.scanning = true;
-      try {
-        const sample = await sampleOfflinePcd(id, offlineDisplayQuery());
-        if (revision === sampleRevision && !busy.value && !displayLoad.paused) acceptOfflineSample(sample);
-      }
-      catch (error) { if (id === offlineSession.value) message.value = `视图刷新失败：${(error as Error).message}`; }
-      finally {
-        resampling = false;
-        displayLoad.scanning = false;
-        if (resamplePending) { resamplePending = false; scheduleSample(); }
-      }
-    }, 900);
+  /** 四类显示点独立保留；合并数组仅供裁剪边界和旧摘要使用。 */
+  function acceptPctSample(sample: PctEditSample) {
+    if (sample.sessionId !== pctSession.value) return;
+    pctLayers.value = sample.layers;
+    pctCosts.value = sample.costs;
+    pctLayerIds.value = sample.layerIds;
+    pctTotals.value = sample.totals;
+    pctLayerCount.value = sample.layerCount;
+    pctCostThreshold.value = sample.costThreshold;
+    const arrays = PCT_CATEGORIES.map(category => sample.layers[category]);
+    const bounds: [number, number, number, number, number, number] = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    for (const points of arrays)
+      for (let index = 0; index < points.length; index += 3)
+        for (let axis = 0; axis < 3; axis++) {
+          bounds[axis] = Math.min(bounds[axis], points[index + axis]);
+          bounds[axis + 3] = Math.max(bounds[axis + 3], points[index + axis]);
+        }
+    if (!arrays.some(points => points.length)) bounds.fill(0);
+    const previous = snapshot.value;
+    snapshot.value = { points: new Float32Array(), bounds, grid: previous?.grid || null,
+      frames: 0, unsynced: 0, clipped: 0, limited: false,
+      preview: sample.preview, undo: sample.undo, redo: sample.redo };
+    displayLoad.shown = arrays.reduce((count, points) => count + points.length / 3, 0);
+    originalPoints.value = sample.totals.ground + sample.totals.blocked + sample.totals.ceiling;
+    initializeClip(new Float32Array(), bounds);
   }
   function scheduleLiveDisplay() {
     clearTimeout(liveDisplayTimer);
     if (!worker || offlineReady.value) return;
     liveDisplayTimer = window.setTimeout(() => worker?.postMessage({ type: "display", display: displayQuery() }), 500);
   }
-  function setCamera(position: [number, number, number], distance: number, matrix: number[]) {
+  function setCamera(position: [number, number, number], distance: number, _matrix: number[]) {
     cameraPosition = position;
     cameraDistance = Number.isFinite(distance) ? distance : 0;
-    if (matrix.length === 16 && matrix.every(Number.isFinite)) cameraMatrix = matrix;
-    sampleRevision++;
-    scheduleSample();
     scheduleLiveDisplay();
   }
   watch(display, () => {
     localStorage.setItem("ros-platform.mapping-display.v1", JSON.stringify(display));
-    sampleRevision++;
-    scheduleSample();
     scheduleLiveDisplay();
   });
+  watch(offlineDisplay, value => localStorage.setItem("ros-platform.mapping-offline-display.v1", JSON.stringify(value)));
   watch(archiveRealtime, value => localStorage.setItem("ros-platform.mapping-archive.v1", String(value)));
   const grid = computed<GridImage | null>(() => {
     if ((sessionConfig?.gridSource || config.gridSource) === "topic") return liveGrid.value;
@@ -226,6 +270,13 @@ export function useMapping(
   });
   const repairDraft = ref<import("../lib/mapping/model").RepairDraft | null>(null);
   const visual = computed(() => ({
+    pctLayers: pctLayers.value,
+    pctCosts: pctCosts.value,
+    pctLayerIds: pctLayerIds.value,
+    pctEditCategory: pctEditCategory.value,
+    pctCostThreshold: pctCostThreshold.value,
+    pctVisibility: { ...pctVisibility },
+    offlineHeightGradient: !running.value && (imported.value || offlineReady.value),
     repairDraft: repairDraft.value,
     clipBounds: clipBounds.value,
     snapshot: snapshot.value,
@@ -246,7 +297,7 @@ export function useMapping(
   const status = computed(() =>
     !running.value
       ? hasSession.value
-        ? offlineReady.value ? archiveWarning.value ? "归档不完整 · 可编辑" : "完整点云编辑" : "快照编辑"
+        ? pctSession.value ? "PCT 分类编辑" : offlineReady.value ? archiveWarning.value ? "归档不完整 · 可编辑" : "完整点云编辑" : "快照编辑"
         : "待接收"
       : !connected.value
         ? "连接中 / 已断线"
@@ -299,6 +350,8 @@ export function useMapping(
           ? { ...snapshot.value, grid: data.snapshot.grid, frames: data.snapshot.frames,
               unsynced: data.snapshot.unsynced, clipped: data.snapshot.clipped } as MappingSnapshot
           : data.snapshot;
+        if (imported.value && !offlineReady.value)
+          displayLoad.shown = data.snapshot.renderPoints.length / 3;
         if (!running.value && (!offlineSession.value || offlineReady.value))
           initializeClip(data.snapshot.points, data.snapshot.bounds);
         if (!archiveFinalizing) busy.value = false;
@@ -346,10 +399,11 @@ export function useMapping(
     busy.value = true;
     try {
       validateMappingConfig(config);
+      const provider = values.ros_provider === "gateway" ? "rosbridge" : values.ros_provider || "rosbridge";
       if (
         !enabled.value ||
         !values.ros_bridge_url ||
-        values.ros_provider === "mock"
+        provider === "mock"
       )
         throw Error("请先在平台设置连接真实 rosbridge");
       if (hasSession.value) throw Error("当前已有快照，请先导出并新建任务");
@@ -387,9 +441,9 @@ export function useMapping(
       running.value = true;
       hasSession.value = true;
       const timeout = Math.max(8000, Number(values.timeout_ms) || 8000),
-        source = `${values.ros_provider || "rosbridge"}:${values.ros_bridge_url}`;
+        source = `${provider}:${values.ros_bridge_url}`;
       adapter = createSharedRosLiveAdapter({
-        provider: values.ros_provider || "rosbridge",
+        provider,
         url: values.ros_bridge_url,
         timeoutMs: timeout,
         sharedKey: `ros-nav-test:${source}:${timeout}`,
@@ -532,17 +586,25 @@ export function useMapping(
     startSerial++;
     importSerial++;
     importAbort?.abort();
-    sampleRevision++;
     importAbort = null;
-    clearTimeout(sampleTimer);
     clearTimeout(liveDisplayTimer);
     if (offlineSession.value) void removeOfflinePcd(offlineSession.value).catch(error => {
       message.value = `临时会话清理失败：${error.message}；请重启后端并检查临时目录`;
     });
     offlineSession.value = "";
+    if (pctSession.value) void removeMappingPct(pctSession.value, pctAccessToken()).catch(error => {
+      message.value = `PCT 临时会话清理失败：${error.message}`;
+    });
+    pctSession.value = "";
+    pctLayers.value = null;
+    pctCosts.value = null;
+    pctLayerIds.value = null;
+    pctTotals.value = null;
+    pctLayerCount.value = 0;
+    pctCostThreshold.value = 20;
     originalPoints.value = 0;
     offlineReady.value = false;
-    Object.assign(displayLoad, { paused: false, scanning: false, shown: 0, visibleCount: 0, overBudget: false });
+    displayLoad.shown = 0;
     archiveFinalizing = false;
     archiveWarning.value = "";
     liveGrid.value = null;
@@ -572,6 +634,28 @@ export function useMapping(
   }
   function preview(spec: FilterSpec) {
     if (running.value || busy.value) return;
+    if (pctSession.value) {
+      if (!pctVisibility[pctEditCategory.value]) { message.value = "请先显示要处理的 PCT 类别"; return; }
+      if (spec.kind === "polygon") { message.value = "请使用主视图圈选"; return; }
+      let query: OfflineDisplayQuery;
+      try { query = offlineDisplayQuery(); }
+      catch (error) { message.value = (error as Error).message; return; }
+      const id = pctSession.value;
+      const selection = activeClipSelection();
+      const effective = selection ? { ...spec, selection } as FilterSpec : spec;
+      previewSpec = effective;
+      busy.value = true;
+      message.value = `正在逐层处理完整 PCT 的${pctEditCategory.value}类别…`;
+      void previewMappingPct(id, pctEditCategory.value, effective, query, pctAccessToken())
+        .then(sample => {
+          acceptPctSample(sample);
+          if (id === pctSession.value) message.value = sample.previewConflicts
+            ? `PCT 预览已就绪；${sample.previewConflicts} 个结果点与其他地表类别冲突，已跳过且未覆盖原类别。请检查预览后再确认。`
+            : "PCT 分类处理预览已就绪；确认后按原层回写所选类别。";
+        }).catch(error => { message.value = `PCT 处理失败：${error.message}`; })
+        .finally(() => { busy.value = false; });
+      return;
+    }
     if (spec.kind === "surfaceRepair" && (!offlineReady.value || !offlineSession.value)) {
       message.value = "地表修补需要完整点云会话，请先导入 PCD 或结束完整归档";
       return;
@@ -580,7 +664,9 @@ export function useMapping(
     const effectiveSpec = selection ? { ...spec, selection } as FilterSpec : spec;
     previewSpec = effectiveSpec;
     if (offlineReady.value && offlineSession.value) {
-      sampleRevision++;
+      let query: OfflineDisplayQuery;
+      try { query = offlineDisplayQuery(); }
+      catch (error) { message.value = (error as Error).message; return; }
       if (spec.kind === "polygon") {
         message.value = "当前点云后端不支持此类平面多边形；请使用主视图圈选";
         return;
@@ -590,25 +676,41 @@ export function useMapping(
       message.value = spec.kind === "sor" || spec.kind === "radius"
         ? "正在对完整点云建立空间索引并执行邻域滤波…"
         : "正在处理完整点云…";
-      void previewOfflinePcd(id, effectiveSpec, offlineDisplayQuery()).then(sample => {
+      void previewOfflinePcd(id, effectiveSpec, query).then(sample => {
         acceptOfflineSample(sample);
         if (id === offlineSession.value)
           message.value = sample.repair ? `修补预览：新增 ${sample.repair.added} 点；参考 ${sample.repair.support} 点，内点比例 ${(sample.repair.inlier_ratio * 100).toFixed(1)}%，拟合误差 ${(sample.repair.rmse * 1000).toFixed(1)} mm。青色为新增点样本，确认后才合并。` : `完整点云处理预览已就绪：保留 ${sample.totalPoints.toLocaleString()} 点；确认后才会替换原始编辑阶段。`;
       })
         .catch(error => { message.value = `处理失败：${error.message}`; })
-        .finally(() => { busy.value = false; if (resamplePending) scheduleSample(); });
+        .finally(() => { busy.value = false; });
       return;
     }
     command("preview", { spec: effectiveSpec });
   }
   function edit(type: "apply" | "discard" | "undo" | "redo") {
     if (running.value || busy.value) return;
-    if (offlineReady.value && offlineSession.value) {
-      sampleRevision++;
+    if (pctSession.value) {
+      let query: OfflineDisplayQuery;
+      try { query = offlineDisplayQuery(); }
+      catch (error) { message.value = (error as Error).message; return; }
+      const id = pctSession.value;
       busy.value = true;
-      void editOfflinePcd(offlineSession.value, type, offlineDisplayQuery()).then(acceptOfflineSample)
+      void editMappingPct(id, type, query, pctAccessToken()).then(sample => {
+        acceptPctSample(sample);
+        history.value.push(`${new Date().toISOString()} pct:${type}${type === "apply" ? " " + JSON.stringify({ category: pctEditCategory.value, spec: previewSpec }) : ""}`);
+        message.value = `PCT ${type === "apply" ? "处理已应用" : type === "discard" ? "预览已取消" : type === "undo" ? "已撤销" : "已重做"}。`;
+      }).catch(error => { message.value = `PCT 编辑失败：${error.message}`; })
+        .finally(() => { busy.value = false; });
+      return;
+    }
+    if (offlineReady.value && offlineSession.value) {
+      let query: OfflineDisplayQuery;
+      try { query = offlineDisplayQuery(); }
+      catch (error) { message.value = (error as Error).message; return; }
+      busy.value = true;
+      void editOfflinePcd(offlineSession.value, type, query).then(acceptOfflineSample)
         .catch(error => { message.value = `编辑失败：${error.message}`; })
-        .finally(() => { busy.value = false; if (resamplePending) scheduleSample(); });
+        .finally(() => { busy.value = false; });
     } else command(type);
     history.value.push(
       `${new Date().toISOString()} ${type}${type === "apply" ? " " + JSON.stringify(previewSpec) : ""}`,
@@ -627,38 +729,22 @@ export function useMapping(
       const header = await file.slice(0, 16384).text();
       if (disposed || serial !== importSerial) return;
       const compressed = /^DATA\s+binary_compressed\s*$/im.test(header);
-      if (file.size > 8 * 1024 ** 3) throw Error("PCD 超过 8 GB 上传上限");
-      if (compressed && file.size > 100 * 1024 * 1024)
-        throw Error("大文件 binary_compressed 尚不支持流式编辑，请先转为 binary PCD");
       if (!compressed) {
-        if (!cameraMatrix) throw Error("三维视图尚未就绪，无法确定当前视野；请稍候重试导入");
         importAbort = new AbortController();
-        let sample: OfflineSample | null = null;
-        try {
-          sample = await importOfflinePcd(file, importAbort.signal, offlineDisplayQuery());
-        } catch (backendError) {
-          if (disposed || serial !== importSerial) return;
-          if (file.size > 100 * 1024 * 1024) throw backendError;
-          message.value = `本机大点云服务不可用，使用浏览器小文件模式：${(backendError as Error).message}`;
-        }
-        if (sample) {
-          if (disposed || serial !== importSerial) {
-            void removeOfflinePcd(sample.sessionId).catch(error => console.error("建图临时会话清理失败", error));
-            return;
-          }
-          sessionConfig = cloneMappingConfig(config);
-          offlineSession.value = sample.sessionId;
-          offlineReady.value = true;
-          acceptOfflineSample(sample);
-          hasSession.value = true;
-          imported.value = true;
-          busy.value = false;
-          message.value = sample.overBudget
-            ? `已保留原始 XYZ ${sample.totalPoints.toLocaleString()} 点；当前视野 ${sample.visibleCount?.toLocaleString()} 点超过保护上限，请缩小视野或调整上限。`
-            : `已保留原始 XYZ ${sample.totalPoints.toLocaleString()} 点；当前视野完整显示 ${displayLoad.shown.toLocaleString()} 点。离线 PCD 不含射线历史。`;
-          scheduleSample();
+        const sample = await importOfflinePcd(file, importAbort.signal, offlineDisplayQuery());
+        if (disposed || serial !== importSerial) {
+          void removeOfflinePcd(sample.sessionId).catch(error => console.error("建图临时会话清理失败", error));
           return;
         }
+        sessionConfig = cloneMappingConfig(config);
+        offlineSession.value = sample.sessionId;
+        offlineReady.value = true;
+        acceptOfflineSample(sample);
+        hasSession.value = true;
+        imported.value = true;
+        busy.value = false;
+        message.value = `已读取原始 XYZ ${sample.totalPoints.toLocaleString()} 点，当前显示 ${displayLoad.shown.toLocaleString()} 点；编辑与导出仍使用完整 PCD。`;
+        return;
       }
       const buffer = await file.arrayBuffer();
       if (disposed || serial !== importSerial) return;
@@ -674,10 +760,10 @@ export function useMapping(
       );
       cloud.geometry.dispose();
       cloud.material.dispose();
-      if (points.length > 3000000) throw Error("浏览器编辑上限为 100 万点");
       sessionConfig = cloneMappingConfig(config);
       command("reset", { config: sessionConfig });
-      command("import", { points });
+      const query = offlineDisplayQuery();
+      command("import", { points, displayVoxel: "displayVoxel" in query ? query.displayVoxel : null });
       hasSession.value = true;
       imported.value = true;
       message.value =
@@ -699,6 +785,35 @@ export function useMapping(
       if (serial === importSerial) importAbort = null;
     }
   }
+  /** pickle 整图留在后端五通道栅格，浏览器只接收分类显示样本。 */
+  async function importPct(file: File) {
+    if (running.value || busy.value || hasSession.value) {
+      message.value = "请先新建任务再导入 PCT pickle";
+      return;
+    }
+    busy.value = true;
+    importing.value = true;
+    const serial = ++importSerial;
+    importAbort = new AbortController();
+    try {
+      const sample = await importMappingPct(file, offlineDisplayQuery(), pctAccessToken(),
+        pctImportThreshold.value, pctImportBodyHeight.value, importAbort.signal);
+      if (disposed || serial !== importSerial) {
+        await removeMappingPct(sample.sessionId, pctAccessToken());
+        return;
+      }
+      pctSession.value = sample.sessionId;
+      offlineReady.value = true;
+      hasSession.value = true;
+      imported.value = true;
+      acceptPctSample(sample);
+      message.value = `已读取完整 PCT 五通道栅格；当前显示 ${displayLoad.shown.toLocaleString()} 点，处理和导出保留类别与层号。`;
+    } catch (error) {
+      if (serial === importSerial) message.value = `PCT 导入失败：${(error as Error).message}`;
+    } finally {
+      if (serial === importSerial) { busy.value = false; importing.value = false; importAbort = null; }
+    }
+  }
   function download(
     name: string,
     data: BlobPart,
@@ -711,7 +826,7 @@ export function useMapping(
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
-  function exportFile(kind: "pcd" | "pgm" | "yaml" | "json" | "trajectory") {
+  function exportFile(kind: "pcd" | "pickle" | "pgm" | "yaml" | "json" | "trajectory") {
     const s = snapshot.value;
     if (!s || running.value || busy.value || s.preview) {
       message.value = "结束接收并应用或取消预览后再导出";
@@ -719,6 +834,16 @@ export function useMapping(
     }
     const name =
       outputName.value.replace(/[^\p{L}\p{N}_-]/gu, "_") || "mapping";
+    if (pctSession.value) {
+      if (kind !== "pickle") { message.value = "PCT 结果请导出完整 pickle；其他格式不能保留类别和代价"; return; }
+      void fetch(mappingPctDownloadUrl(pctSession.value, name), {
+        headers: pctAccessToken() ? { "X-PCT-Access-Token": pctAccessToken() } : {},
+      }).then(async response => {
+        if (!response.ok) throw Error((await response.json().catch(() => ({}))).detail || `导出失败：${response.status}`);
+        download(`${name}.pickle`, await response.arrayBuffer());
+      }).catch(error => { message.value = `PCT 导出失败：${error.message}`; });
+      return;
+    }
     if (kind === "pcd") {
       if (offlineReady.value && offlineSession.value) {
         const link = document.createElement("a");
@@ -800,10 +925,10 @@ export function useMapping(
     disposed = true;
     startSerial++;
     clearInterval(timer);
-    clearTimeout(sampleTimer);
     clearTimeout(liveDisplayTimer);
     importAbort?.abort();
     if (offlineSession.value) void removeOfflinePcd(offlineSession.value).catch(error => console.error("建图临时会话清理失败", error));
+    if (pctSession.value) void removeMappingPct(pctSession.value, pctAccessToken()).catch(error => console.error("PCT 临时会话清理失败", error));
     release();
     worker?.terminate();
   });
@@ -822,14 +947,21 @@ export function useMapping(
     imported,
     importing,
     display,
-    displayLimit,
+    offlineDisplay,
     displayLoad,
-    pauseDisplayLoading,
-    resumeDisplayLoading,
+    applyOfflineDisplay,
     archiveRealtime,
     archiveWarning,
     totalPoints,
     offlineSession,
+    pctSession,
+    pctImportThreshold,
+    pctImportBodyHeight,
+    pctLayerCount,
+    pctLayers,
+    pctTotals,
+    pctVisibility,
+    pctEditCategory,
     offlineReady,
     originalPoints,
     repairDraft,
@@ -851,6 +983,7 @@ export function useMapping(
     preview,
     edit,
     importPcd,
+    importPct,
     exportFile,
   };
 }

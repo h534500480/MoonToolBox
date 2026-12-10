@@ -26,7 +26,7 @@ const { defaultMappingConfig, validateMappingConfig, cloneMappingConfig, migrate
 const { clipCloud, decodeCloud, filterCloud } = await import(urls.cloud);
 const { RayGrid, encodePgm } = await import(urls.grid);
 const { encodePcd, encodeMapYaml } = await import(urls.export);
-const { sampleCloud } = await import(urls.sample);
+const { displayVoxelPoints, sampleCloud } = await import(urls.sample);
 const pcd = encodePcd(Float32Array.from([1.25, -2, 3]));
 assert.match(
   new TextDecoder().decode(pcd.slice(0, -12)),
@@ -101,6 +101,7 @@ padded.height = 2;
 padded.row_step = 24;
 assert.deepEqual(Array.from(decodeCloud(padded)), [1, 2, 3, 4, 5, 6]);
 const points = Float32Array.from([0, 0, 0, 0.1, 0, 0, 0.2, 0, 0, 50, 50, 50]);
+assert.deepEqual(Array.from(displayVoxelPoints(Float32Array.from([.01, 0, 0, .02, 0, 0, 1, 0, 0]), .1)), [.01, 0, 0, 1, 0, 0].map(Math.fround));
 assert.equal(
   filterCloud(points, { kind: "radius", radius: 0.3, neighbors: 2 }).length,
   9,
@@ -177,6 +178,7 @@ const context = vm.createContext({
   defaultMappingConfig,
   validateMappingConfig,
   sampleCloud,
+  displayVoxelPoints,
   structuredClone,
   Float32Array,
   Uint8Array,
@@ -190,6 +192,12 @@ function send(type, extra = {}) {
 function latest() {
   return outputs.filter((m) => m.type === "snapshot").at(-1).snapshot;
 }
+send("reset", { config });
+send("import", { points: Float32Array.from([.01, 0, 0, .02, 0, 0, 1, 0, 0]), displayVoxel: .1 });
+assert.equal(latest().points.length, 9, "浏览器编辑源点保持全量");
+assert.equal(latest().renderPoints.length, 6, "显示降采样只影响渲染数组");
+send("offlineDisplay", { voxel: null });
+assert.equal(latest().renderPoints.length, 9, "关闭显示降采样恢复全部原始点");
 send("reset", { config });
 send("cloud", { message: message([1, 1, 1], 1, "wrong") });
 assert.match(outputs.at(-2).message, /坐标系/);

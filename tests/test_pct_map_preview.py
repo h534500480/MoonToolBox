@@ -13,6 +13,30 @@ from app.services.pct_map_preview import PctMapPreview
 
 
 class PctMapPreviewTest(unittest.TestCase):
+  def test_ground_below_uses_absolute_height_and_nearest_lower_floor(self):
+    """层号顺序和预览预算不影响向下查询，负高度也不能回退到零平面。"""
+    data = np.full((5, 4, 3, 4), np.nan, dtype=np.float32)
+    data[0] = 5
+    for layer, height in enumerate([3.2, -1.75, 0.8, np.nan]):
+      data[3, layer] = height
+    with tempfile.TemporaryDirectory() as folder:
+      path = Path(folder) / "floors.pickle"
+      path.write_bytes(pickle.dumps({"data": data, "resolution": 0.1, "center": [2, 3]}))
+      preview = PctMapPreview(str(path), 0.5)
+    preview.build(1)
+    for start, ground, layer in [(4, 3.2, 0), (1.3, 0.8, 2), (-1, -1.75, 1), (-1.75, -1.75, 1)]:
+      with self.subTest(start=start):
+        hit = preview.query_ground_below(2, 3, start)
+        self.assertTrue(hit["hit"])
+        self.assertAlmostEqual(hit["z"], ground, places=5)
+        self.assertAlmostEqual(hit["body_z"], ground + 0.5, places=5)
+        self.assertEqual(hit["layer"], layer)
+    self.assertFalse(preview.query_ground_below(2, 3, -2)["hit"])
+    self.assertFalse(preview.query_ground_below(100, 100, 5)["hit"])
+    for invalid in [float("nan"), float("inf")]:
+      with self.assertRaises(ValueError):
+        preview.query_ground_below(2, 3, invalid)
+
   def test_layers_and_raycast(self):
     data = np.full((5, 2, 3, 4), np.nan, dtype=np.float32)
     data[0] = 5

@@ -112,6 +112,7 @@ ALL_TOOL_DEFINITIONS = [
             ToolField(key="offline_map_display_mode", label="离线地图显示方式", value="voxel"),
             ToolField(key="offline_map_point_size", label="离线点云大小", value="0.06"),
             ToolField(key="offline_map_point_color", label="离线点云颜色", value="#d7dee8"),
+            ToolField(key="offline_map_layer_contrast", label="离线点云分层对比度", value="0.45"),
             ToolField(key="offline_map_voxel_color", label="占据网格颜色", value="#a79d86"),
             ToolField(key="initial_pose_base_height_offset_m", label="初始化 base 高度偏移 m", value="0.35"),
             ToolField(key="initial_pose_ground_normal_radius_m", label="初始化地面法线半径 m", value="0.80"),

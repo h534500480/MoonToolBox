@@ -4,11 +4,12 @@
  *
  * 设计要点：
  * 1. 前端只依赖这个抽象，不直接散落使用 roslib。
- * 2. 当前实现 rosbridge 和 mock 两种 provider，后续新增 provider 时只需扩展这里。
+ * 2. 在共享会话下分发 rosbridge、Gateway 或演示数据源。
  * 3. 订阅返回取消函数，便于显示项移除或暂停时释放资源。
  * 4. rosbridge 连接断开后会自动重连，并在重连成功后自动恢复订阅。
  */
 import * as ROSLIB from "roslib";
+import { GatewayLiveAdapter } from "./gatewayLiveAdapter";
 
 export interface RosLiveConfig {
   provider: string;
@@ -68,7 +69,7 @@ export interface RosLiveAdapter {
     topicName: string,
     messageType: string,
     message: Record<string, unknown>,
-  ): void;
+  ): void | Promise<void>;
   callService(
     serviceName: string,
     serviceType: string,
@@ -175,9 +176,7 @@ class SharedRosSession {
         topicName: string,
         messageType: string,
         message: Record<string, unknown>,
-      ) => {
-        this.baseAdapter.publish(topicName, messageType, message);
-      },
+      ) => this.baseAdapter.publish(topicName, messageType, message),
       callService: (
         serviceName: string,
         serviceType: string,
@@ -200,6 +199,10 @@ class SharedRosSession {
       reconnecting: Boolean(snapshot.reconnecting),
       message: snapshot.message,
     };
+  }
+
+  reconnect(): Promise<void> {
+    return this.baseAdapter.requestReconnect();
   }
 
   private releaseClient(clientId: string) {
@@ -372,13 +375,13 @@ class SharedRosSession {
 }
 
 const sharedRosSessionMap = new Map<string, SharedRosSession>();
-const activeRosbridgeAdapters = new Set<RosbridgeLiveAdapter>();
-let suspendedAdapters: RosbridgeLiveAdapter[] = [];
+const activeLiveAdapters = new Set<RosLiveAdapter>();
+let suspendedAdapters: RosLiveAdapter[] = [];
 
 // 刷新不能保留 WebSocket；尽力在页面离开时取消订阅并关闭，不清除用户接入意图。
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => {
-    suspendedAdapters = [...activeRosbridgeAdapters];
+    suspendedAdapters = [...activeLiveAdapters];
     suspendedAdapters.forEach(adapter => adapter.disconnect());
   });
   window.addEventListener("pageshow", event => {
@@ -523,7 +526,7 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
   }
 
   connect(): Promise<void> {
-    activeRosbridgeAdapters.add(this);
+    activeLiveAdapters.add(this);
     this.manualDisconnect = false;
     if (this.connected) {
       return Promise.resolve();
@@ -536,7 +539,7 @@ class RosbridgeLiveAdapter implements RosLiveAdapter {
   }
 
   disconnect(): void {
-    activeRosbridgeAdapters.delete(this);
+    activeLiveAdapters.delete(this);
     this.manualDisconnect = true;
     this.clearReconnectTimer();
     this.detachAllTopicHandles();
@@ -987,6 +990,9 @@ export function createRosLiveAdapter(config: RosLiveConfig): RosLiveAdapter {
   if (config.provider === "mock") {
     return new MockRosLiveAdapter(config);
   }
+  if (config.provider === "gateway") {
+    return new GatewayLiveAdapter(config, activeLiveAdapters);
+  }
   return new RosbridgeLiveAdapter(config);
 }
 
@@ -1034,4 +1040,9 @@ export function getSharedRosSessionStats(
     };
   }
   return session.getStats();
+}
+
+/** 手动更新网关凭证后，现有组件仍共用同一个新连接。 */
+export function reconnectSharedRosSession(sharedKey: string): Promise<void> | undefined {
+  return sharedRosSessionMap.get(sharedKey)?.reconnect();
 }

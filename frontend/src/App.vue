@@ -141,6 +141,12 @@ const fallbackRosNavTool: ToolDefinition = {
       placeholder: "#d7dee8",
     },
     {
+      key: "offline_map_layer_contrast",
+      label: "离线点云分层对比度",
+      value: "0.45",
+      placeholder: "0.45",
+    },
+    {
       key: "offline_map_voxel_color",
       label: "占据网格颜色",
       value: "#a79d86",
