@@ -23,39 +23,10 @@ from app.models import (
     ToolRunRequest,
     ToolRunResponse,
 )
-from app.services.costmap_playback import run_costmap
-from app.services.browser_bridge import list_tabs, start_browser
-from app.services.cpp_runner import run_global_relocalization_candidates, run_pcd_map, run_pcd_tile
+from app.services.cpp_runner import run_pcd_map, run_pcd_tile
 from app.services.dialogs import browse_local_path
-from app.services.global_relocalization import (
-    export_manual_candidates,
-    load_candidates,
-    preview_pcd_points,
-)
-from app.services.mtslash_exporter import (
-    fetch_mtslash_browser_favorites,
-    fetch_mtslash_favorites,
-    run_mtslash_export,
-    start_mtslash_login_session,
-    submit_mtslash_login,
-)
-from app.services.network_scan import run_network_scan
-from app.services.nav_recordings import (
-    delete_nav_recording_file,
-    list_nav_recording_files,
-    read_nav_recording_text,
-    save_nav_recording,
-)
-from app.services.nav_offline_map import preview_nav_offline_map, raycast_nav_offline_map
 from app.services.pcd_preview import preview_pcd_tile
 from app.services.preferences import load_preferences, save_preferences
-from app.services.ros_data_source import (
-    inspect_ros_data_source,
-    list_ros_topics,
-    load_ros_data_source_config,
-    save_ros_data_source_config,
-)
-from app.services.ros_runtime_params import list_ros_runtime_params
 from app.services.system_info import get_system_info
 from app.services.system_actions import open_path_in_system
 
@@ -90,17 +61,23 @@ def put_preferences(payload: PreferencesPayload):
 
 @router.get("/ros/data-source", response_model=RosDataSourceConfig)
 def get_ros_data_source():
+    from app.services.ros_data_source import load_ros_data_source_config
+
     return load_ros_data_source_config()
 
 
 @router.put("/ros/data-source", response_model=RosDataSourceConfig)
 def put_ros_data_source(payload: RosDataSourceConfig):
+    from app.services.ros_data_source import save_ros_data_source_config
+
     return save_ros_data_source_config(payload)
 
 
 @router.post("/ros/data-source/inspect", response_model=RosInspectionResponse)
 def post_ros_data_source_inspect(payload: RosDataSourceConfig):
     try:
+        from app.services.ros_data_source import inspect_ros_data_source
+
         return inspect_ros_data_source(payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -109,6 +86,8 @@ def post_ros_data_source_inspect(payload: RosDataSourceConfig):
 @router.post("/ros/topics", response_model=RosTopicListResponse)
 def post_ros_topics(payload: RosDataSourceConfig):
     try:
+        from app.services.ros_data_source import list_ros_topics
+
         return list_ros_topics(payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -117,6 +96,8 @@ def post_ros_topics(payload: RosDataSourceConfig):
 @router.post("/ros/runtime-params", response_model=RosRuntimeParamsResponse)
 def post_ros_runtime_params(payload: RosDataSourceConfig):
     try:
+        from app.services.ros_runtime_params import list_ros_runtime_params
+
         return list_ros_runtime_params(payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -174,6 +155,8 @@ def get_local_pgm_image(path: str):
 @router.get("/files/text")
 def get_local_text(path: str):
     try:
+        from app.services.nav_recordings import read_nav_recording_text
+
         return {"path": path, "content": read_nav_recording_text(path)}
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -181,17 +164,23 @@ def get_local_text(path: str):
 
 @router.get("/nav-recordings", response_model=NavRecordingFileListResponse)
 def get_nav_recordings():
+    from app.services.nav_recordings import list_nav_recording_files
+
     return list_nav_recording_files()
 
 
 @router.post("/nav-recordings", response_model=NavRecordingFileListResponse)
 def post_nav_recording(payload: NavRecordingSaveRequest):
+    from app.services.nav_recordings import save_nav_recording
+
     return save_nav_recording(payload)
 
 
 @router.delete("/nav-recordings", response_model=NavRecordingFileListResponse)
 def delete_nav_recording(payload: DeletePathRequest):
     try:
+        from app.services.nav_recordings import delete_nav_recording_file
+
         return delete_nav_recording_file(payload.path)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -209,6 +198,8 @@ def get_global_relocalization_pcd_preview(path: str, max_points: int = 90000):
     if not is_tool_enabled("global_relocalization_candidates"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.global_relocalization import preview_pcd_points
+
         return preview_pcd_points(path=path, max_points=max_points)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -227,6 +218,8 @@ def get_ros_nav_offline_map_preview(
     if not is_tool_enabled("ros_nav_test"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.nav_offline_map import preview_nav_offline_map
+
         return preview_nav_offline_map(
             pcd_path=pcd_path,
             map_yaml_path=map_yaml_path,
@@ -247,6 +240,8 @@ def post_ros_nav_offline_map_raycast(payload: dict):
     if not is_tool_enabled("ros_nav_test"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.nav_offline_map import raycast_nav_offline_map
+
         return raycast_nav_offline_map(
             origin=payload.get("origin") or [],
             direction=payload.get("direction") or [],
@@ -267,6 +262,8 @@ def get_global_relocalization_candidates(path: str, max_candidates: int = 200000
     if not is_tool_enabled("global_relocalization_candidates"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.global_relocalization import load_candidates
+
         return load_candidates(path=path, max_candidates=max_candidates)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -277,6 +274,8 @@ def post_global_relocalization_manual_export(payload: dict):
     if not is_tool_enabled("global_relocalization_candidates"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.global_relocalization import export_manual_candidates
+
         return export_manual_candidates(payload)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -294,6 +293,8 @@ def post_mtslash_login_captcha():
     if not is_tool_enabled("mtslash_export"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.mtslash_exporter import start_mtslash_login_session
+
         return start_mtslash_login_session()
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -305,6 +306,8 @@ def post_mtslash_login(payload: dict):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     values = {key: str(value) for key, value in payload.items()}
     try:
+        from app.services.mtslash_exporter import submit_mtslash_login
+
         return submit_mtslash_login(values)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -315,6 +318,8 @@ def get_mtslash_favorites(session_id: str, max_pages: int = 200):
     if not is_tool_enabled("mtslash_export"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.mtslash_exporter import fetch_mtslash_favorites
+
         max_pages = max(1, min(max_pages, 200))
         return fetch_mtslash_favorites(session_id=session_id, max_pages=max_pages)
     except RuntimeError as exc:
@@ -326,6 +331,8 @@ def get_mtslash_browser_favorites(browser: str = "edge", max_pages: int = 200):
     if not is_tool_enabled("mtslash_export"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.mtslash_exporter import fetch_mtslash_browser_favorites
+
         max_pages = max(1, min(max_pages, 200))
         return fetch_mtslash_browser_favorites(browser=browser, max_pages=max_pages)
     except RuntimeError as exc:
@@ -338,6 +345,8 @@ def post_mtslash_browser_start(payload: dict):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     browser = str(payload.get("browser", "edge"))
     try:
+        from app.services.browser_bridge import start_browser
+
         return start_browser(browser)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -348,6 +357,8 @@ def get_mtslash_browser_tabs(browser: str = "edge"):
     if not is_tool_enabled("mtslash_export"):
         raise HTTPException(status_code=404, detail="Tool not enabled")
     try:
+        from app.services.browser_bridge import list_tabs
+
         return {"status": "success", "items": list_tabs(browser)}
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -369,10 +380,16 @@ def run_tool(tool_key: str, request: ToolRunRequest):
         if tool_key == "pcd_tile":
             return run_pcd_tile(values)
         if tool_key == "global_relocalization_candidates":
+            from app.services.cpp_runner import run_global_relocalization_candidates
+
             return run_global_relocalization_candidates(values)
         if tool_key == "network_scan":
+            from app.services.network_scan import run_network_scan
+
             return run_network_scan(values)
         if tool_key == "costmap":
+            from app.services.costmap_playback import run_costmap
+
             return run_costmap(values)
         if tool_key == "ros_nav_test":
             logs = [
@@ -392,6 +409,8 @@ def run_tool(tool_key: str, request: ToolRunRequest):
                 },
             )
         if tool_key == "mtslash_export":
+            from app.services.mtslash_exporter import run_mtslash_export
+
             return run_mtslash_export(values)
     except RuntimeError as exc:
         return ToolRunResponse(

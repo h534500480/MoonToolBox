@@ -123,9 +123,12 @@ TileSplitResult split_tiles(const TileSplitOptions& options) {
 
     std::map<TileKey, std::vector<PointRecord>> tiles;
     std::size_t point_count = 0;
-    reader.for_each_xyz([&](float x, float y, float z) {
-        const TileKey key{tile_coord(static_cast<double>(x), options.tile_size), tile_coord(static_cast<double>(y), options.tile_size)};
-        tiles[key].push_back(PointRecord{x, y, z, 0.0F});
+    reader.for_each_xyzi([&](float x, float y, float z, float intensity) {
+        const TileKey key{
+            tile_coord(static_cast<double>(x), options.tile_size),
+            tile_coord(static_cast<double>(y), options.tile_size),
+        };
+        tiles[key].push_back(PointRecord{x, y, z, intensity});
         ++point_count;
     });
 

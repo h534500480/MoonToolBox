@@ -15,23 +15,34 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 from urllib.error import URLError
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 import pystray
 from PIL import Image, ImageDraw
 
 
-BACKEND_URL = "http://127.0.0.1:8000"
+BACKEND_PORT = int(os.environ.get("ROS_TOOL_PORT", "8000"))
+GUARD_PORT = int(os.environ.get("ROS_TOOL_GUARD_PORT", "38547"))
+BACKEND_URL = f"http://127.0.0.1:{BACKEND_PORT}"
 HEALTH_URL = f"{BACKEND_URL}/api/health"
-HEALTH_TIMEOUT_SECONDS = 1.0
+
+
+def _browser_url() -> str:
+    """为浏览器入口追加时间戳，避免旧版 index.html 缓存导致前端黑屏。"""
+    return f"{BACKEND_URL}/?{urlencode({'_rt': str(int(time.time()))})}"
+
+
+HEALTH_TIMEOUT_SECONDS = 2.0
 READY_RETRY_INTERVAL_SECONDS = 0.5
-READY_MAX_ATTEMPTS = 60
+READY_MAX_ATTEMPTS = 180
 STATE_FILENAME = "tray_state.json"
 ICON_FILENAME = "MoonToolBox.ico"
 BACKEND_OUT_LOG = "backend.out.log"
 BACKEND_ERR_LOG = "backend.err.log"
 _SINGLE_INSTANCE_GUARD: socket.socket | None = None
+_DIRECT_OPENER = build_opener(ProxyHandler({}))
 
 
 class TrayApplication:
@@ -67,15 +78,15 @@ class TrayApplication:
             self.attached_to_existing_backend = True
             self.browser_opened = True
             self._write_state(None)
-            webbrowser.open(BACKEND_URL)
+            webbrowser.open(_browser_url())
         else:
             self.start_backend()
             self.monitor_thread.start()
         self.icon.run()
 
     def start_backend(self) -> None:
-        self.backend_stdout = open(self.logs_dir / BACKEND_OUT_LOG, "a", encoding="utf-8")
-        self.backend_stderr = open(self.logs_dir / BACKEND_ERR_LOG, "a", encoding="utf-8")
+        self.backend_stdout = open(self.logs_dir / BACKEND_OUT_LOG, "w", encoding="utf-8")
+        self.backend_stderr = open(self.logs_dir / BACKEND_ERR_LOG, "w", encoding="utf-8")
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         env = os.environ.copy()
         env["ROS_TOOL_RELOAD"] = "0"
@@ -102,7 +113,7 @@ class TrayApplication:
                 self.icon.title = "MoonToolBox"
                 if not self.browser_opened:
                     self.browser_opened = True
-                    webbrowser.open(BACKEND_URL)
+                    webbrowser.open(_browser_url())
                     self.icon.notify("MoonToolBox 已启动，可通过托盘再次打开界面。", "MoonToolBox")
                 return
             time.sleep(READY_RETRY_INTERVAL_SECONDS)
@@ -110,7 +121,7 @@ class TrayApplication:
         self.icon.notify("后端启动超时，请查看 logs 目录中的日志。", "MoonToolBox")
 
     def on_open_interface(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
-        webbrowser.open(BACKEND_URL)
+        webbrowser.open(_browser_url())
 
     def on_open_logs(self, icon: pystray.Icon, item: pystray.MenuItem) -> None:
         os.startfile(str(self.logs_dir))
@@ -133,10 +144,20 @@ class TrayApplication:
         self._clear_state()
 
     def _backend_is_ready(self) -> bool:
+        """通过强制直连本机的方式检查后端，避免系统代理干扰 127.0.0.1 健康检查。"""
+        request = Request(HEALTH_URL, headers={"Cache-Control": "no-cache"})
         try:
-            with urlopen(HEALTH_URL, timeout=HEALTH_TIMEOUT_SECONDS) as response:
+            with _DIRECT_OPENER.open(request, timeout=HEALTH_TIMEOUT_SECONDS) as response:
                 return response.status == 200
         except (URLError, TimeoutError, OSError):
+            return self._backend_port_is_open()
+
+    def _backend_port_is_open(self) -> bool:
+        """健康接口暂时不可达时，补充检查本机端口，降低已启动后端被误报超时的概率。"""
+        try:
+            with socket.create_connection(("127.0.0.1", BACKEND_PORT), timeout=HEALTH_TIMEOUT_SECONDS):
+                return True
+        except OSError:
             return False
 
     def _write_state(self, backend_pid: int | None) -> None:
@@ -195,7 +216,7 @@ def ensure_single_instance() -> bool:
     global _SINGLE_INSTANCE_GUARD
     port_guard = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        port_guard.bind(("127.0.0.1", 38547))
+        port_guard.bind(("127.0.0.1", GUARD_PORT))
     except OSError:
         return False
     _SINGLE_INSTANCE_GUARD = port_guard
@@ -204,7 +225,7 @@ def ensure_single_instance() -> bool:
 
 def main() -> int:
     if not ensure_single_instance():
-        webbrowser.open(BACKEND_URL)
+        webbrowser.open(_browser_url())
         return 0
     app = TrayApplication()
     app.run()

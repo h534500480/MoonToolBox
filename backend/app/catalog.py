@@ -173,7 +173,7 @@ def load_tool_module_config() -> Dict[str, bool]:
         return defaults
 
     try:
-        raw = json.loads(MODULE_CONFIG_PATH.read_text(encoding="utf-8"))
+        raw = json.loads(MODULE_CONFIG_PATH.read_text(encoding="utf-8-sig"))
     except (json.JSONDecodeError, OSError):
         return defaults
 

@@ -8,12 +8,15 @@ import { TransformControls } from "three/examples/jsm/controls/TransformControls
 import { raycastRosNavOfflineMap } from "../api/client";
 import type { NavViewerDisplay } from "../lib/ros/displayRegistry";
 import { createSharedRosLiveAdapter, type RosLiveConfig } from "../lib/ros/liveAdapter";
+import { createOfflineVoxelRender, voxelSurfaceColor } from "../lib/ros/offlineVoxelRender";
+
+type OfflineMapDisplayMode = "voxel" | "pointcloud" | "render";
 
 interface NavViewerExpose {
   focusOnNdtPose: () => { ok: boolean; message: string };
   attachOfflineMapPointCloud: (payload: OfflineMapPointCloudPayload) => { ok: boolean; message: string };
   clearOfflineMapPointCloud: () => void;
-  setOfflineMapDisplayMode: (mode: "voxel" | "pointcloud") => { ok: boolean; message: string };
+  setOfflineMapDisplayMode: (mode: OfflineMapDisplayMode) => { ok: boolean; message: string };
   attachInitialPosePointCloud: (payload: InitialPosePointCloudPayload) => { ok: boolean; message: string };
   attachInitialPoseLatestPointCloud: (topic: string) => { ok: boolean; message: string };
   updateInitialPosePointCloudSize: (pointSize: number) => { ok: boolean; message: string };
@@ -161,6 +164,7 @@ let initialPosePointCloud: THREE.Points | null = null;
 let offlineMapGroup: THREE.Group | null = null;
 let offlineMapPoints: THREE.Points | null = null;
 let offlineMapVoxelMesh: THREE.InstancedMesh | null = null;
+let offlineVoxelRender: ReturnType<typeof createOfflineVoxelRender> | null = null;
 let offlineMapRawPositions: Float32Array | null = null;
 let offlineMapVoxelCenters: Float32Array | null = null;
 let offlineMapVoxelSize = 0.1;
@@ -235,7 +239,8 @@ const baseLinkHudTone = computed(() => {
 });
 const offlineClipActive = ref(false);
 const activeOfflineClipFace = ref<keyof BoundsPayload | null>(null);
-const offlineMapDisplayMode = ref<"voxel" | "pointcloud">("voxel");
+const offlineMapDisplayMode = ref<OfflineMapDisplayMode>("voxel");
+const offlineVoxelColor = new THREE.Color();
 
 function hasOfflineMapRaycastCache() {
   return Boolean(offlineMapRawPositions && offlineMapRawPositions.length > 0);
@@ -1417,13 +1422,34 @@ function updateOfflineMapGeometry() {
   updateOfflineMapVoxelGeometry();
 }
 
+function disposeOfflineVoxelRender() {
+  offlineVoxelRender?.dispose();
+  offlineVoxelRender = null;
+}
+
+function syncOfflineVoxelRender() {
+  if (offlineMapDisplayMode.value !== "render") {
+    disposeOfflineVoxelRender();
+    return;
+  }
+  if (!scene || !renderer || !offlineMapVoxelMesh) {
+    return;
+  }
+  if (!offlineVoxelRender) {
+    offlineVoxelRender = createOfflineVoxelRender(scene, renderer, offlineMapVoxelMesh);
+  } else {
+    offlineVoxelRender.update();
+  }
+}
+
 function updateOfflineMapVisibility() {
   if (offlineMapPoints) {
     offlineMapPoints.visible = offlineMapDisplayMode.value === "pointcloud";
   }
   if (offlineMapVoxelMesh) {
-    offlineMapVoxelMesh.visible = offlineMapDisplayMode.value === "voxel";
+    offlineMapVoxelMesh.visible = offlineMapDisplayMode.value === "voxel" || offlineMapDisplayMode.value === "render";
   }
+  syncOfflineVoxelRender();
 }
 
 function updateOfflineMapPointCloudGeometry() {
@@ -1482,13 +1508,22 @@ function updateOfflineMapVoxelGeometry() {
     }
     matrix.compose(new THREE.Vector3(x, y, z), rotation, scale);
     offlineMapVoxelMesh.setMatrixAt(visibleCount, matrix);
+    offlineMapVoxelMesh.setColorAt(
+      visibleCount,
+      voxelSurfaceColor(x, y, z, offlineMapVoxelSize, offlineVoxelColor),
+    );
     visibleCount += 1;
   }
   offlineMapVoxelMesh.count = visibleCount;
   offlineMapVoxelMesh.instanceMatrix.needsUpdate = true;
+  if (offlineMapVoxelMesh.instanceColor) {
+    offlineMapVoxelMesh.instanceColor.needsUpdate = true;
+  }
   updateOfflineMapVisibility();
   if (offlineMapDisplayMode.value === "voxel") {
     sceneStatus.value = `离线占据网格显示 ${visibleCount} / ${Math.floor(offlineMapVoxelCenters.length / 3)} 个 voxel`;
+  } else if (offlineMapDisplayMode.value === "render") {
+    sceneStatus.value = `离线渲染显示 ${visibleCount} / ${Math.floor(offlineMapVoxelCenters.length / 3)} 个 voxel`;
   }
 }
 
@@ -1537,7 +1572,7 @@ function buildVoxelCentersFromPointCloud(positions: Float32Array, voxelSize: num
   return centers;
 }
 
-function setOfflineMapDisplayMode(mode: "voxel" | "pointcloud") {
+function setOfflineMapDisplayMode(mode: OfflineMapDisplayMode) {
   if (!offlineMapRawPositions && !offlineMapVoxelCenters) {
     return { ok: false, message: "请先加载离线地图。" };
   }
@@ -1545,6 +1580,10 @@ function setOfflineMapDisplayMode(mode: "voxel" | "pointcloud") {
   updateOfflineMapVisibility();
   if (mode === "voxel" && offlineMapVoxelCenters) {
     sceneStatus.value = `已切换到占据网格显示: ${Math.floor(offlineMapVoxelCenters.length / 3)} 个 voxel。`;
+    return { ok: true, message: sceneStatus.value };
+  } else if (mode === "render" && offlineMapVoxelMesh && offlineMapVoxelCenters) {
+    offlineVoxelRender?.update();
+    sceneStatus.value = `已切换到渲染显示: ${offlineMapVoxelMesh.count} / ${Math.floor(offlineMapVoxelCenters.length / 3)} 个 voxel。`;
     return { ok: true, message: sceneStatus.value };
   } else if (mode === "pointcloud" && offlineMapRawPositions) {
     sceneStatus.value = `已切换到点云显示: ${Math.floor(offlineMapRawPositions.length / 3)} 点。`;
@@ -1577,7 +1616,7 @@ function attachOfflineMapPointCloud(payload: OfflineMapPointCloudPayload) {
   }
 
   clearOfflineMapPointCloud();
-  offlineMapDisplayMode.value = "voxel";
+  offlineMapDisplayMode.value = "render";
   offlineMapRawPositions = positions.slice(0, cursor);
   offlineMapVoxelSize = Math.max(0.03, Number(payload.occupancy?.voxel_m || payload.pcd.voxel_leaf_m || 0.1));
   const voxelCenters = Array.isArray(payload.occupancy?.voxels) ? payload.occupancy.voxels : [];
@@ -1632,8 +1671,8 @@ function attachOfflineMapPointCloud(payload: OfflineMapPointCloudPayload) {
     offlineMapGroup.add(offlineMapVoxelMesh);
     updateOfflineMapVoxelGeometry();
   }
-  updateOfflineMapVisibility();
   scene.add(offlineMapGroup);
+  setOfflineMapDisplayMode("render");
   const displayedVoxelCount = Math.floor((offlineMapVoxelCenters?.length ?? 0) / 3);
   const sourceVoxelCount = payload.occupancy?.occupied_count && payload.occupancy.occupied_count > 0
     ? payload.occupancy.occupied_count
@@ -1643,6 +1682,7 @@ function attachOfflineMapPointCloud(payload: OfflineMapPointCloudPayload) {
 }
 
 function clearOfflineMapPointCloud() {
+  disposeOfflineVoxelRender();
   if (offlineMapGroup) {
     clearThreeObject(offlineMapGroup);
     offlineMapGroup = null;
@@ -3729,6 +3769,15 @@ onBeforeUnmount(() => {
             @click="setOfflineMapDisplayMode('pointcloud')"
           >
             点云
+          </button>
+          <button
+            type="button"
+            :class="{ active: offlineMapDisplayMode === 'render' }"
+            :disabled="!offlineClipActive"
+            title="使用暮光材质和阴影渲染占据 voxel"
+            @click="setOfflineMapDisplayMode('render')"
+          >
+            渲染
           </button>
         </div>
         <div class="nav-offline-clip-axis-control" aria-label="离线点云六向裁剪">

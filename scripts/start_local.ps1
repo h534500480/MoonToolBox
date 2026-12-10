@@ -3,6 +3,11 @@ $ErrorActionPreference = "Stop"
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $Root
 
+$ReleaseProfileScript = Join-Path $PSScriptRoot "release_profile.ps1"
+if (Test-Path $ReleaseProfileScript) {
+  . $ReleaseProfileScript
+}
+
 $EmbeddedPython = Join-Path $Root "runtime\python\python.exe"
 $VenvPython = Join-Path $Root ".venv\Scripts\python.exe"
 $Python = $null
@@ -12,8 +17,10 @@ $BackendOutLog = Join-Path $LogDir "backend.out.log"
 $BackendErrLog = Join-Path $LogDir "backend.err.log"
 $TrayOutLog = Join-Path $LogDir "tray.out.log"
 $TrayErrLog = Join-Path $LogDir "tray.err.log"
-$BackendUrl = "http://127.0.0.1:8000"
+$BackendPort = if ($env:ROS_TOOL_PORT) { $env:ROS_TOOL_PORT } else { "8000" }
+$BackendUrl = "http://127.0.0.1:$BackendPort"
 $HealthUrl = "$BackendUrl/api/health"
+$IsPortableRuntime = Test-Path (Join-Path $Root "runtime")
 
 function Invoke-Checked {
   param(
@@ -137,7 +144,10 @@ function Initialize-RuntimeVenv {
   Invoke-PipInstall @("-r", "backend\requirements.txt")
 }
 
-if (Test-EmbeddedPython) {
+if ($IsPortableRuntime) {
+  if (-not (Test-EmbeddedPython)) {
+    throw "Portable Python runtime is missing or incomplete under runtime\python. Please use the packaged release folder and keep runtime\python together with this app."
+  }
   $Python = $EmbeddedPython
 } else {
   Initialize-RuntimeVenv
@@ -149,20 +159,27 @@ if (-not (Test-Path "frontend\dist\index.html")) {
 }
 
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
+foreach ($RunLog in @($BackendOutLog, $BackendErrLog, $TrayOutLog, $TrayErrLog)) {
+  if (Test-Path $RunLog) {
+    Clear-Content -LiteralPath $RunLog
+  }
+}
 $env:ROS_TOOL_RELOAD = "0"
+$env:NO_PROXY = "127.0.0.1,localhost"
+$env:no_proxy = "127.0.0.1,localhost"
 
 $TrayScript = Join-Path $Root "scripts\tray_launcher.py"
 if (-not (Test-Path $TrayScript)) {
   throw "Tray launcher not found: $TrayScript"
 }
 
-$PythonGui = Join-Path (Split-Path $Python -Parent) "pythonw.exe"
-$LauncherExecutable = if (Test-Path $PythonGui) { $PythonGui } else { $Python }
+$LauncherExecutable = $Python
+$TrayArguments = '"' + ([string]$TrayScript) + '"'
 
 Write-Host "Starting MoonToolBox tray..."
 $TrayProcess = Start-Process `
   -FilePath $LauncherExecutable `
-  -ArgumentList $TrayScript `
+  -ArgumentList $TrayArguments `
   -WorkingDirectory $Root `
   -RedirectStandardOutput $TrayOutLog `
   -RedirectStandardError $TrayErrLog `

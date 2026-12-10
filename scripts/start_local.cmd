@@ -1,3 +1,3 @@
 @echo off
-cd /d %~dp0\..
-powershell -ExecutionPolicy Bypass -File scripts\start_local.ps1
+cd /d "%~dp0\.."
+powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\start_local.ps1"

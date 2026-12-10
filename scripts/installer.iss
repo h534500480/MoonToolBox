@@ -1,7 +1,19 @@
-#define MyAppName "MoonToolBox"
+#ifndef MyAppName
+  #define MyAppName "MoonToolBox"
+#endif
 #define MyAppVersion "0.1.0"
 #define MyAppPublisher "TreeMoon"
-#define MyAppExeName "scripts\start_local.vbs"
+#ifndef MyAppExeName
+  #define MyAppExeName "scripts\start_local.vbs"
+#endif
+
+#ifndef MyAppId
+  #define MyAppId "{{47D9C134-6420-49E3-82DD-D27C5D4B4C46}"
+#endif
+
+#ifndef MyOutputBaseFilename
+  #define MyOutputBaseFilename "MoonToolBoxSetup"
+#endif
 
 #ifndef PackageSourceDir
   #define PackageSourceDir "..\release\MoonToolBox"
@@ -16,7 +28,7 @@
 #endif
 
 [Setup]
-AppId={{47D9C134-6420-49E3-82DD-D27C5D4B4C46}
+AppId={#MyAppId}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
@@ -24,7 +36,7 @@ DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\release
-OutputBaseFilename=MoonToolBoxSetup
+OutputBaseFilename={#MyOutputBaseFilename}
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern

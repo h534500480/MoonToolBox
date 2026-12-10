@@ -11,7 +11,7 @@ ROS Tool Suite 是一个面向 ROS 地图处理、定位导航调试、网络扫
 - `cpp/`：C++ 核心和 CLI，包括 PCD 地图生成、切片、全局重定位候选点生成、costmap 回放、网络扫描等性能敏感逻辑。
 - `src/ros_tool_suite/`：早期 Python 桌面工具和兼容入口。
 - `scripts/`：本地启动、安装、构建和发行脚本。
-- `backend/data/tool_modules.json`：运行时工具模块启用开关，影响 `/api/tools` 返回结果；该文件属于本地状态并被 `.gitignore` 忽略。`data/tool_modules.json` 是仓库内保留的模块开关样例/旧路径文件。
+- `data/tool_modules.json`：运行时工具模块启用开关，影响 `/api/tools` 返回结果。`backend/data/tool_preferences.json` 保存分区和收藏偏好，属于本地状态并被 `.gitignore` 忽略。
 
 ## 关键入口
 
@@ -19,15 +19,23 @@ ROS Tool Suite 是一个面向 ROS 地图处理、定位导航调试、网络扫
 - Web 前端：`cd .\frontend && npm run dev`
 - 桌面兼容入口：`python .\tool_suite_gui.py`
 - 生产构建：`cd .\frontend && npm run build`
+- 默认便携发行包（PCD）：`.\scripts\build_dist.cmd`
+- PCD 临时便携发行包：`.\scripts\build_dist_pcd.cmd`
+- 默认安装包（PCD）：`.\scripts\build_installer.cmd`
+- PCD 临时安装包：`.\scripts\build_installer_pcd.cmd`
 
 ## 工具分区与偏好
 
 前端默认分区包含 `全部工具 / 收藏夹 / 地图处理 / 网络工具 / 感知工具 / 娱乐分区 / 其他工具`。工具实际分区可通过偏好持久化到 `backend/data/tool_preferences.json`；默认归类逻辑在 `frontend/src/App.vue` 的 `defaultSectionForTool` 中。
 
+打包脚本支持 `-Profile full|pcd`。默认 `pcd` 构建 `MoonToolBox-PCD` 发行目录/zip，只启用并打包 `pcd_map` 与 `pcd_tile`：C++ 只编译并收录 `pcd_map_cli.exe`、`pcd_tile_cli.exe`，另编译带 ico 资源的 `moon_toolbox_launcher.exe` 并复制为发行根目录 `rostoolbox.exe`；包内会写入只启用 `pcd_map` 和 `pcd_tile` 的 `data/tool_modules.json`。PCD 包还会删除非 PCD 后端 service 文件以及禁用模块对应的前端异步 chunk，前端主入口和首页行为保持普通版本，不再通过发行 profile 改 UI。`ToolForm.vue` 对 ROS 实时连接层 `liveAdapter.ts` 使用动态导入，避免 PCD 首屏静态加载 `roslib/@xmldom` 并在干净机器上触发 XML 解析空值异常。PCD 包内 `scripts/release_profile.ps1` 会设置 `ROS_TOOL_PORT=8010` 和 `ROS_TOOL_GUARD_PORT=38548`，避免与完整工具箱默认的 8000 端口和托盘单实例端口互相串包。PCD C++ 目标使用静态 MSVC 运行库，启动脚本在发行包中只使用随包 `runtime/python`，目标机器不需要安装 Python、Node.js、CMake、编译器或 VC Redistributable。若需要完整工具箱发行包，显式运行 `scripts/build_dist.ps1 -Profile full` 或 `scripts/build_installer.ps1 -Profile full`。
+
+PCD 切片通过 `PCDReader::for_each_xyzi()` 保留输入点强度，缺少 `intensity` 字段时沿用零值。
+
 ## 当前工具接入方式
 
 1. 在 `backend/app/catalog.py` 增加 `ToolDefinition`。
-2. 在运行环境的 `backend/data/tool_modules.json` 打开对应 key；若该文件不存在，`catalog.py` 会按工具定义生成默认启用配置。
+2. 在运行环境的 `data/tool_modules.json` 打开对应 key；若该文件不存在，`catalog.py` 会按工具定义生成默认启用配置。
 3. 如需专用页面，在 `frontend/src/components/ToolForm.vue` 中按 `tool.key` 分支挂载组件。
 4. 如需真实后端执行，在 `backend/app/api/routes.py` 的 `/tools/{tool_key}/run` 分支接入服务或 CLI。
 
@@ -45,7 +53,7 @@ ROS Tool Suite 是一个面向 ROS 地图处理、定位导航调试、网络扫
 - `frontend/src/lib/ros/displayRegistry.ts` 负责把 topic 类型映射到主视图显示类型；当前三维主视图除 `PointCloud2 / OccupancyGrid / Path / TF / Pose / PoseArray / LaserScan` 外，还支持 `visualization_msgs/msg/Marker`、`scan_planner_msgs/msg/Bspline` 和 `geometry_msgs/msg/Twist`，便于直接调试 SCAN-Planner 一类带自定义轨迹与 Marker 可视化的话题。Pose 和 PoseArray 在 `Nav3DViewer.vue` 中按消息的 position.z 和完整 quaternion 渲染三维位姿；右下角“机器狗位置”HUD 默认从 `/display/tf` 解析 `base_link` 到 fixed frame 的链路，聚焦/障碍区锚点继续使用 x/y/z/yaw 摘要。
 - `frontend/src/components/Nav3DViewer.vue` 中的 Marker 支持当前已覆盖 SCAN-Planner 调试常用形状：`ARROW / SPHERE / CYLINDER / LINE_STRIP / LINE_LIST / SPHERE_LIST`；`scan_planner_msgs/msg/Bspline` 当前按前端近似采样成折线显示，用于快速判断局部轨迹走势，不追求与规划器内部求值完全一致。
 - `ros_nav_test` 的初始化定位已从松手即发布的平面流程改为 3D 候选预览流程：在 `Nav3DViewer.vue` 中拖拽生成候选箭头，`ToolForm.vue` 可临时订阅点云 topic 抓取下一帧并绑定到候选位姿，主视图用 Three.js `TransformControls` 支持平移/旋转微调，确认后再发布 `/initialpose` 并清理箭头、控件和点云资源。点云绑定会优先借助 TF 转成 `base_link` 局部快照，TF 不足时退回原始局部坐标并提示。
-- `ros_nav_test` 支持离线地图 PCD 预览和初始化地面吸附：前端在导航页选择 `offline_map_pcd`、`offline_map_yaml`、点云下采样、占据 voxel 尺寸和最大点数，后端 `/api/tools/ros_nav_test/offline-map-preview` 调用 C++ `nav_pcd_preview_cli.exe` 读取并体素下采样 PCD，同时解析 `map.yaml` 中的 `image/resolution/origin` 和 PGM 宽高，并用下采样点云按独立的 `offline_map_occupancy_voxel_m` 构建稀疏三维占据缓存；预览响应会返回占据 voxel 中心点，`Nav3DViewer.vue` 默认用 Three.js `InstancedMesh` 显示占据网格，也可在左上角切回下采样点云显示。`/api/tools/ros_nav_test/offline-map-raycast` 根据前端相机射线查找可靠地面命中点和法线。初始化拖拽时 yaw 仍由用户拖拽方向决定，z 使用命中地面高度加 `initial_pose_base_height_offset_m`，roll/pitch 由地面法线决定；射线无可靠命中时回退旧平面逻辑。`/api/files/pgm-image` 会把 PGM 转成 PNG 供 Three.js 贴到 map 坐标平面。`Nav3DViewer.vue` 按 map 坐标渲染离线地图和 PGM 参考底图，并在画布左上角提供六面裁剪按钮，移动包围盒上下、左右、前后边界以隐藏局部地图。
+- `ros_nav_test` 支持离线地图 PCD 预览和初始化地面吸附：前端在导航页选择 `offline_map_pcd`、`offline_map_yaml`、点云下采样、占据 voxel 尺寸和最大点数，后端 `/api/tools/ros_nav_test/offline-map-preview` 调用 C++ `nav_pcd_preview_cli.exe` 读取并体素下采样 PCD，同时解析 `map.yaml` 中的 `image/resolution/origin` 和 PGM 宽高，并用下采样点云按独立的 `offline_map_occupancy_voxel_m` 构建稀疏三维占据缓存；预览响应会返回占据 voxel 中心点，`Nav3DViewer.vue` 默认用 Three.js `InstancedMesh` 显示占据网格，可在左上角切换至下采样点云，或使用 `offlineVoxelRender.ts` 提供的材质与阴影渲染占据 voxel。`/api/tools/ros_nav_test/offline-map-raycast` 根据前端相机射线查找可靠地面命中点和法线。初始化拖拽时 yaw 仍由用户拖拽方向决定，z 使用命中地面高度加 `initial_pose_base_height_offset_m`，roll/pitch 由地面法线决定；射线无可靠命中时回退旧平面逻辑。`/api/files/pgm-image` 会把 PGM 转成 PNG 供 Three.js 贴到 map 坐标平面。`Nav3DViewer.vue` 按 map 坐标渲染离线地图和 PGM 参考底图，并在画布左上角提供六面裁剪按钮，移动包围盒上下、左右、前后边界以隐藏局部地图。
 
 ## 全局重定位候选点工具
 

@@ -21,6 +21,7 @@ public:
 
     void read_header();
     void for_each_xyz(const std::function<void(float, float, float)>& visitor) const;
+    void for_each_xyzi(const std::function<void(float, float, float, float)>& visitor) const;
 
 private:
     struct FieldSpec {

@@ -35,13 +35,7 @@ import type {
   ToolDefinition,
 } from "../types";
 import { buildDisplayLabel, inferDisplayKind, isPointCloudMessageType, type NavViewerDisplay } from "../lib/ros/displayRegistry";
-import {
-  createRosLiveAdapter,
-  createSharedRosLiveAdapter,
-  getSharedRosSessionStats,
-  type RosSubscriptionOptions,
-  type SharedRosSessionStats,
-} from "../lib/ros/liveAdapter";
+import type { RosLiveAdapter, RosSubscriptionOptions, SharedRosSessionStats } from "../lib/ros/liveAdapter";
 
 const Nav3DViewer = defineAsyncComponent(() => import("./Nav3DViewer.vue"));
 const NavTopicPanelList = defineAsyncComponent(() => import("./NavTopicPanelList.vue"));
@@ -105,7 +99,7 @@ interface Nav3DViewerComponentExpose {
   focusOnNdtPose: () => { ok: boolean; message: string };
   attachOfflineMapPointCloud: (payload: NavOfflineMapPreviewResponse) => { ok: boolean; message: string };
   clearOfflineMapPointCloud: () => void;
-  setOfflineMapDisplayMode: (mode: "voxel" | "pointcloud") => { ok: boolean; message: string };
+  setOfflineMapDisplayMode: (mode: OfflineMapDisplayMode) => { ok: boolean; message: string };
   attachInitialPosePointCloud: (payload: { topic: string; message: any; color?: string; pointSize?: number; pointColorMode?: "solid" | "layered" }) => { ok: boolean; message: string };
   attachInitialPoseLatestPointCloud: (topic: string, pointSize?: number) => { ok: boolean; message: string };
   updateInitialPosePointCloudSize: (pointSize: number) => { ok: boolean; message: string };
@@ -113,6 +107,8 @@ interface Nav3DViewerComponentExpose {
   clearInitialPoseCandidate: () => void;
   setInitialPoseTransformMode: (mode: "translate" | "rotate") => { ok: boolean; message: string };
 }
+
+type OfflineMapDisplayMode = "voxel" | "pointcloud" | "render";
 
 interface NavPanelItem {
   id: string;
@@ -458,11 +454,13 @@ const initialPoseTopicDropdownOpen = ref(false);
 const offlineMapLoading = ref(false);
 const offlineMapMessage = ref("");
 const offlineMapPreview = ref<NavOfflineMapPreviewResponse | null>(null);
-const offlineMapDisplayMode = ref<"voxel" | "pointcloud">("voxel");
+const offlineMapDisplayMode = ref<OfflineMapDisplayMode>("voxel");
 let costmapTimer: number | undefined;
 let rosSharedStatsTimer: number | undefined;
-let navDelayAdapter: ReturnType<typeof createSharedRosLiveAdapter> | null = null;
-let navControlAdapter: ReturnType<typeof createSharedRosLiveAdapter> | null = null;
+let navDelayAdapter: RosLiveAdapter | null = null;
+let navControlAdapter: RosLiveAdapter | null = null;
+let rosLiveModule: typeof import("../lib/ros/liveAdapter") | null = null;
+let rosLiveModulePromise: Promise<typeof import("../lib/ros/liveAdapter")> | null = null;
 let navSessionAutoSaved = false;
 let navExitSaveInFlight: Promise<void> | null = null;
 const navDelayUnsubscribeMap = new Map<string, () => void>();
@@ -846,6 +844,17 @@ function buildRosSharedSessionKey() {
   return `ros-nav-test:${formValues.ros_provider || "rosbridge"}:${formValues.ros_bridge_url || ""}:${normalizeRosBridgeTimeoutMs(formValues.timeout_ms)}`;
 }
 
+async function loadRosLiveModule() {
+  if (rosLiveModule) {
+    return rosLiveModule;
+  }
+  if (!rosLiveModulePromise) {
+    rosLiveModulePromise = import("../lib/ros/liveAdapter");
+  }
+  rosLiveModule = await rosLiveModulePromise;
+  return rosLiveModule;
+}
+
 function disconnectNavControlAdapter() {
   navControlAdapter?.disconnect();
   navControlAdapter = null;
@@ -853,6 +862,7 @@ function disconnectNavControlAdapter() {
 
 async function ensureNavControlAdapterConnected() {
   if (!navControlAdapter) {
+    const { createSharedRosLiveAdapter } = await loadRosLiveModule();
     navControlAdapter = createSharedRosLiveAdapter({
       ...buildRosLiveConfig(),
       adapterName: "导航控制下发",
@@ -878,7 +888,10 @@ function refreshRosSharedStats() {
   if (props.tool.key !== "ros_nav_test") {
     return;
   }
-  rosSharedSessionStats.value = getSharedRosSessionStats(buildRosSharedSessionKey());
+  if (!rosLiveModule) {
+    return;
+  }
+  rosSharedSessionStats.value = rosLiveModule.getSharedRosSessionStats(buildRosSharedSessionKey());
 }
 
 function stopRosSharedStatsPolling() {
@@ -1325,6 +1338,7 @@ async function reconnectNavDelayPanel() {
     navDelayMessage.value = "当前没有配置要监控的话题。";
     return;
   }
+  const { createSharedRosLiveAdapter } = await loadRosLiveModule();
   navDelayAdapter = createSharedRosLiveAdapter({
     provider: formValues.ros_provider || "rosbridge",
     url: formValues.ros_bridge_url || "",
@@ -1919,6 +1933,7 @@ async function publishRosMessage(topicName: string, messageType: string, message
 }
 
 async function callRosService(serviceName: string, serviceType: string, args: Record<string, unknown>) {
+  const { createRosLiveAdapter } = await loadRosLiveModule();
   const adapter = createRosLiveAdapter({
     ...buildRosLiveConfig(),
     adapterName: `调用 ${serviceName}`,
@@ -2215,7 +2230,7 @@ async function loadOfflineMapPointCloud() {
       String(normalizedOfflineMapMaxVoxels()),
     );
     offlineMapPreview.value = result;
-    offlineMapDisplayMode.value = "voxel";
+    offlineMapDisplayMode.value = "render";
     const attachResult = navViewerRef.value?.attachOfflineMapPointCloud(result);
     offlineMapMessage.value = attachResult?.message
       || `已加载离线地图点云: ${result.pcd.sampled_count} / ${result.pcd.input_points} 点`;
@@ -2236,7 +2251,7 @@ function clearOfflineMapPointCloud() {
   offlineMapMessage.value = "已清除离线地图点云。";
 }
 
-function setOfflineMapDisplayMode(mode: "voxel" | "pointcloud") {
+function setOfflineMapDisplayMode(mode: OfflineMapDisplayMode) {
   offlineMapDisplayMode.value = mode;
   const result = navViewerRef.value?.setOfflineMapDisplayMode(mode);
   offlineMapMessage.value = result?.message || "请先加载离线地图。";
@@ -3747,6 +3762,14 @@ data: [0, 0, 100, ...]</pre>
                   @click="setOfflineMapDisplayMode('pointcloud')"
                 >
                   点云
+                </button>
+                <button
+                  type="button"
+                  :class="{ active: offlineMapDisplayMode === 'render' }"
+                  :disabled="offlineMapLoading || !offlineMapPreview"
+                  @click="setOfflineMapDisplayMode('render')"
+                >
+                  渲染
                 </button>
               </div>
               <span class="nav-viewer-status">

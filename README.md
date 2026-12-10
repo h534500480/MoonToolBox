@@ -4,7 +4,7 @@
 
 当前支持通过配置文件控制哪些功能模块在界面和后端中启用：
 
-- 配置文件：`backend/data/tool_modules.json`
+- 配置文件：`data/tool_modules.json`
 
 示例：
 
@@ -30,6 +30,16 @@
   - 对应执行接口会返回 `404 Tool not enabled`
 
 建议在打包前修改这个配置，以裁剪发布版功能范围。
+
+临时只打包 PCD 转 PGM 和 PCD 切片时，不需要修改本机配置，直接使用 PCD 发行配置：
+
+```powershell
+.\scripts\build_dist_pcd.cmd
+```
+
+该配置会在发行目录内写入独立的 `data/tool_modules.json`，只启用 `pcd_map` 和 `pcd_tile`。打包脚本还会只收录这两个 C++ CLI，并删除 PCD 包中不需要的后端 service 和前端异步页面 chunk。
+
+PCD 发行目录根目录会包含 `rostoolbox.exe`，可直接双击启动；`scripts/start_local.cmd` 和 `scripts/start_local.vbs` 仍作为备用入口保留。PCD 包会使用独立后端端口 `8010`，避免和本机普通 `MoonToolBox` 的 `8000` 端口互相串包。
 
 当前项目已经整理成一个可继续扩展的个人工具箱，而不是单一脚本。
 
@@ -172,13 +182,24 @@ npm run dev
 .\scripts\install_local.cmd
 ```
 
-然后生成可拷贝的发行目录和 zip：
+然后生成默认 PCD-only 发行目录和 zip：
 
 ```powershell
 .\scripts\build_dist.cmd
 ```
 
 输出位置：
+
+- `release/MoonToolBox-PCD/`
+- `release/MoonToolBox-PCD.zip`
+
+该默认配置只启用并打包 PCD 转 PGM 和 PCD 切片。若需要完整工具箱发行包，显式指定完整 profile：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_dist.ps1 -Profile full
+```
+
+完整包输出位置：
 
 - `release/MoonToolBox/`
 - `release/MoonToolBox.zip`
@@ -189,7 +210,15 @@ npm run dev
 .\scripts\start_local.cmd
 ```
 
+把 `release/MoonToolBox-PCD/` 拷贝到目标 Windows 机器后，优先双击根目录：
+
+```powershell
+.\rostoolbox.exe
+```
+
 这个发行版会内置 Python 运行时、后端依赖、前端静态文件和 C++ CLI，不要求目标机器安装 Python、Node.js、CMake 或编译器。
+
+PCD 临时发行包还会把 C++ CLI 和根目录启动器链接为静态 MSVC 运行库，目标机器不需要额外安装 Visual C++ Redistributable。启动时优先使用包内 `runtime/python/python.exe`；如果 `runtime/python` 被删掉或复制不完整，会提示发行包不完整。
 
 不要直接复制开发机上的 `.venv/` 到其他电脑；Windows 虚拟环境会记录创建时的 Python 绝对路径，复制后容易出现 `No Python at ...`。请使用 `release/MoonToolBox/` 或 `release/MoonToolBox.zip`。
 
@@ -210,6 +239,28 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_onefile.ps1
 输出位置：
 
 - `release/MoonToolBoxSetup.exe`
+
+当前安装包脚本默认构建 PCD-only 安装包：
+
+```powershell
+.\scripts\build_installer.cmd
+```
+
+输出位置：
+
+- `release/MoonToolBox-PCD-Setup.exe`
+
+若需要完整工具箱安装包，显式指定完整 profile：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build_installer.ps1 -Profile full
+```
+
+完整安装包输出位置：
+
+- `release/MoonToolBoxSetup.exe`
+
+PCD 临时安装包使用独立应用名 `MoonToolBox PCD` 和独立安装标识，不会覆盖普通 `MoonToolBox` 安装。
 
 安装包会包含内置 Python 运行时、后端依赖、前端静态文件和 C++ CLI。安装后可从开始菜单或桌面快捷方式启动。
 

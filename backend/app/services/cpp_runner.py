@@ -8,7 +8,6 @@ import yaml
 from fastapi import HTTPException
 
 from app.models import ToolRunResponse
-from app.services.global_relocalization import export_reviewed_database, load_candidates
 
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -113,6 +112,8 @@ def _run_global_reloc_command(command: List[str]) -> ToolRunResponse:
 def _reviewed_candidate_count(path: Path) -> int:
     """读取 reviewed/candidates 文件的候选数量，用于避免空审核文件覆盖自动生成入口。"""
     try:
+        from app.services.global_relocalization import load_candidates
+
         return int(load_candidates(str(path), max_candidates=500000).get("candidate_count", 0))
     except Exception:
         return 0
@@ -261,6 +262,8 @@ def run_global_relocalization_candidates(values: Dict[str, str]) -> ToolRunRespo
         input_path = Path(input_pcd)
         if not input_path.exists():
             raise HTTPException(status_code=400, detail=f"输入 PCD 不存在: {input_pcd}")
+        from app.services.global_relocalization import export_reviewed_database
+
         exported = export_reviewed_database({
             "output_dir": output_dir,
             "config": config,

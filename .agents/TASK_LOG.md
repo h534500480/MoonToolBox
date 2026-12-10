@@ -1,5 +1,24 @@
 # 任务日志
 
+## 2026-12-10｜提交并同步主分支
+
+- 任务目标：整理并推送 `main` 工作区内已有的源码、脚本和文档变更。
+- 修改文件：`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`、`README.md`，以及 `backend/`、`cpp/`、`frontend/src/`、`scripts/` 下的 PCD 发行、切片和导航相关文件。
+- 主要变更：默认发行配置裁剪为两个 PCD 工具，切片保留点云强度，离线占据地图增加材质与阴影渲染。同步项目地图中的打包入口和渲染说明。
+- 验证：Vite 构建通过。Windows MSVC 构建通过 `pcd_map_cli`、`pcd_tile_cli` 和 `moon_toolbox_launcher`。用 ASCII PCD 样例确认切片保留强度值。改动的 Python 和 PowerShell 文件通过语法检查。
+- 风险、限制或尚未验证项：尚未验证完整安装包、Android 构建、真实地图或机器人联调。未接入的 `AppLauncher.vue`、未引用的 Android 构建资源和两份本地 ZIP 保留在工作区。
+
+## 2026-09-20
+
+- 任务目标：修复 PCD 切片时把输入点云强度固定写为零的问题。
+- 修改文件：
+  - `cpp/include/ros_tool_suite/mapping/pcd_reader.hpp`
+  - `cpp/src/mapping/pcd_reader.cpp`
+  - `cpp/src/slicing/tile_splitter.cpp`
+  - `.agents/TASK_LOG.md`
+- 主要变更：新增 `PCDReader::for_each_xyzi()`，从 ASCII 或 binary PCD 读取 `intensity` 并传递给切片器；没有该字段时以 `0.0F` 兼容回退。`FIELDS` 的字段名统一转小写，因此可识别 CloudCompare 导出的 `Intensity`。切片器改为写入读取到的强度值。
+- 风险、限制或尚未验证项：当前读取实现与既有 XYZ 读取器一致，假设 `x/y/z/intensity` 均为 4 字节浮点字段；尚未使用真实 Qidi PCD 执行端到端切片验证。
+
 ## 2026-08-21
 
 - 任务目标：修复 `pcd_map` 导出的 PGM/YAML 语义，使其能输出未知区、可通行区和障碍区，并更接近 `nav2` 地图逻辑。
@@ -1234,3 +1253,271 @@
 - 风险、限制或尚未验证项：
   - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
   - 尚未连接用户现场 rosbridge 验证 `/display/tf` 是否包含完整 `base_link -> fixed frame` 链路。
+
+- 日期：2026-09-09
+- 任务目标：恢复离线地图裁剪页丢失的非透明渲染模式，并为迁移到 ros_platform 做源项目修复。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `frontend/src/components/Nav3DViewer.vue`
+  - `frontend/src/components/ToolForm.vue`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 将未接入的暮光光照/阴影 voxel 渲染工具重新挂到离线地图显示链路。
+  - 离线地图显示模式从 `占据网格 / 点云` 扩展为 `占据网格 / 点云 / 渲染`。
+  - 加载离线地图后默认进入 `渲染` 模式，并在切换回其他模式或清空地图时释放材质与光照状态。
+  - 为渲染模式补回按 voxel 世界坐标稳定生成的实例色，避免整片单色或透明体素效果。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未用真实离线 PCD 在浏览器中目视核对与截图中材质的一致性。
+
+- 日期：2026-09-09
+- 任务目标：修正离线地图渲染模式过暗、材质效果不接近参考图的问题。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 提高 voxel 实例色的明度和饱和度，使渲染模式呈现偏米黄/灰绿的实体材质。
+  - 调整标准材质为更粗糙的非金属表面，避免黑褐色高对比块面。
+  - 增加暖色环境光和冷色补光，提高暗面可读性。
+  - 关闭 voxel 自接收阴影，保留投影能力，减少密集体素之间被压黑的问题。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未用真实离线 PCD 在浏览器中目视核对最终光照观感。
+
+- 日期：2026-09-09
+- 任务目标：继续修正离线地图渲染模式整体发黑的问题。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 将 voxel 实例色进一步提高到亮米黄区间，避免材质底色被深色背景和标准光照压暗。
+  - 为标准材质增加暖色 emissive 基底，让体素本体在低角度或背光视角仍可读。
+  - 提高 tone mapping 曝光、环境光、半球光、主光和补光强度。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未通过浏览器截图进行最终观感验收。
+
+- 日期：2026-09-09
+- 任务目标：撤销离线地图渲染模式自发光，并排查过暗是否来自后处理或光照链路。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 搜索确认前端未使用 `EffectComposer`、Bloom、ShaderPass 等后处理链路。
+  - 去掉 `emissive` 和 `emissiveIntensity`，避免材质出现发光塑料感。
+  - 将渲染模式材质从 `MeshStandardMaterial` 改为更直接的 `MeshLambertMaterial`，保留受光方向但减少 PBR/tone mapping 压暗。
+  - 将 `ACESFilmicToneMapping` 改为 `LinearToneMapping`，降低电影调色对中间调的压暗影响。
+  - 阴影类型改为 `PCFSoftShadowMap` 且保持 `autoUpdate`，避免静态阴影贴图状态干扰调试。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未通过浏览器截图进行最终光照验收。
+
+- 日期：2026-09-09
+- 任务目标：修复撤销自发光后离线地图渲染模式变成纯黑的问题。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `frontend/src/components/Nav3DViewer.vue`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 渲染模式材质不再启用 `vertexColors`，避免实例色属性异常时将 voxel 颜色乘成黑色。
+  - 停止在离线 voxel 更新流程中写入 `instanceColor`，让 `InstancedMesh` 只负责几何位置。
+  - 使用固定米黄色 `MeshLambertMaterial` 加真实灯光，保留受光实体效果并排除实例色链路干扰。
+  - 适度提高线性曝光、环境光、半球光、主光和补光强度。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未通过浏览器截图确认最终观感。
+
+- 日期：2026-09-09
+- 任务目标：按用户要求回退后续光照/材质实验，恢复到“main 分支和当前分支光照模式不太对”之前的渲染状态。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `frontend/src/components/Nav3DViewer.vue`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 恢复 `MeshStandardMaterial + vertexColors + voxelSurfaceColor + ACESFilmicToneMapping` 渲染链路。
+  - 恢复原始三灯布光、PCF 阴影和静态阴影贴图策略。
+  - 重新接回 voxel 实例色写入，撤销固定色 Lambert、自发光和线性 tone mapping 相关实验。
+  - 保留已恢复的“渲染”显示模式入口、默认加载渲染和模式切换能力。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未继续调整光照问题，当前仅回退到用户指定的修改前状态。
+
+- 日期：2026-09-09
+- 任务目标：将 ros_platform 中已修好的离线地图渲染模式同步回 ros_tool main。
+- 修改文件：
+  - `frontend/src/lib/ros/offlineVoxelRender.ts`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 隐藏旧场景灯光时改为遍历整棵 Three.js 场景树，兼容灯光被放在 Group 内的页面结构。
+  - `MeshStandardMaterial.vertexColors` 改为按几何体是否存在 `color` 属性启用，避免 BoxGeometry 没有顶点颜色时底色被乘黑。
+  - 保留原渲染模式的标准材质、ACES tone mapping、原三灯布光和阴影策略。
+- 风险、限制或尚未验证项：
+  - 已运行 `cd frontend && npm run build`，构建通过；仍有 Three/OrbitControls 大 chunk 常规警告。
+  - 尚未在 ros_tool 页面加载真实离线 PCD 目视确认。
+
+- 日期：2026-09-09
+- 任务目标：核查仅启用 PCD 切片、PCD 转 PGM 的发行配置，以及源码随包交付的原因。
+- 修改文件：`.agents/TASK_LOG.md`（仅追加本次核查记录）。
+- 主要结论：`backend/data/tool_modules.json` 必须显式关闭其余五个工具，遗漏项默认启用；现有 `build_dist.ps1` 复制整个 backend 和六个 CLI，模块开关不做物理裁剪；`build_installer.ps1` 复用该目录；`build_onefile.ps1` 打包的是旧桌面 GUI。当前两个 PCD 核心已通过 C++ CLI 执行，Python 服务与托盘启动器仍以源码交付。
+- 建议方向：增加独立 PCD 发行配置、裁剪导入与前端构建、使用 Nuitka 编译后端及启动器，再通过 Inno Setup 制作安装包；编译版需适配资源路径和动态导入。
+- 风险、限制或尚未验证项：本次仅静态核查与方案说明，未修改功能开关、打包脚本或业务代码；未运行打包，编译发行方案尚未验证。项目整体结构未改变，无需更新项目地图。
+
+## 2026-09-09 临时 PCD 发行包配置
+
+- 日期：2026-09-09
+- 任务目标：新增一套不影响本机完整工具箱的临时 PCD 发行包，只暴露 PCD 转 PGM 和 PCD 切片，并在打包前编译对应 C++ CLI。
+- 修改文件：`scripts/build_dist.ps1`、`scripts/build_installer.ps1`、`scripts/installer.iss`、`scripts/build_dist.cmd`、`scripts/build_installer.cmd`、`scripts/build_dist_pcd.cmd`、`scripts/build_installer_pcd.cmd`、`frontend/src/App.vue`、`frontend/src/components/Sidebar.vue`、`frontend/src/env.d.ts`、`README.md`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：`build_dist.ps1` 增加 `-Profile full|pcd`，默认完整包行为不变；`pcd` profile 输出 `MoonToolBox-PCD`，只编译并收录 `pcd_map_cli.exe` 和 `pcd_tile_cli.exe`，并在发行包内写入只启用这两个模块的 `data/tool_modules.json`。安装包脚本同步支持 profile，PCD 安装包使用独立应用名、输出文件名和 AppId。前端在 `VITE_ROS_TOOL_RELEASE_PROFILE=pcd` 下默认进入 `PCD 转 PGM`，隐藏首页总览，左侧只保留 `全部工具` 分区。
+- 风险、限制或尚未验证项：已运行 PowerShell 语法检查、PCD/普通前端构建、`build_dist.ps1 -Profile pcd` 实际打包和发行包后端 `/api/health`、`/api/tools` 验证；PCD 包内后端只返回 `pcd_map`、`pcd_tile`，`cpp/build` 只包含两个 C++ exe。安装包脚本未实际运行，因为需要 Inno Setup；Python 和前端源码仍按用户要求保留源码交付，C++ 以编译后的 exe 进入包。
+
+## 2026-09-09 PCD 发行包根目录启动器
+
+- 日期：2026-09-09
+- 任务目标：解释并补齐 PCD 便携包根目录缺少启动 exe 的问题，让临时发行目录可直接双击启动。
+- 修改文件：`cpp/CMakeLists.txt`、`cpp/src/launcher/main.cpp`、`scripts/build_dist.ps1`、`scripts/build_installer.ps1`、`scripts/installer.iss`、`README.md`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：新增 Windows C++ 启动器 `moon_toolbox_launcher`，运行时定位同目录下的 `scripts/start_local.vbs` 并通过 `ShellExecuteW` 打开；PCD profile 打包时编译该目标并复制为发行根目录 `MoonToolBox-PCD.exe`，PCD 安装包快捷方式也改为指向该 exe。
+- 风险、限制或尚未验证项：已重新运行 `build_dist.ps1 -Profile pcd`，`moon_toolbox_launcher.exe` 编译通过并复制为 `release/MoonToolBox-PCD/MoonToolBox-PCD.exe`；发行目录根目录文件清单、`cpp/build` 文件清单和包内后端工具清单已验证。旧 `release/MoonToolBox-PCD.zip` 仍被其他进程占用，本次脚本按新逻辑输出了带时间戳的 `release/MoonToolBox-PCD-20260909-154432.zip`；本机普通前端构建已恢复为完整模式。
+
+## 2026-09-09 PCD 包端口隔离修复
+
+- 日期：2026-09-09
+- 任务目标：修复 PCD 便携包打开后仍显示原首页、工具列表为空或看不到两个 PCD 模块的问题。
+- 修改文件：`backend/run.py`、`scripts/start_local.ps1`、`scripts/tray_launcher.py`、`scripts/build_dist.ps1`、`README.md`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：后端启动入口支持 `ROS_TOOL_PORT`；启动脚本会加载包内 `scripts/release_profile.ps1`；托盘启动器使用环境变量生成后端 URL 和单实例端口；PCD profile 打包时写入 `ROS_TOOL_PORT=8010`、`ROS_TOOL_GUARD_PORT=38548`，避免与普通工具箱默认 8000 端口串包。打包脚本在旧 zip 或发行目录被进程锁定时，会改为输出带时间戳的新 zip 或新目录，避免用户误用旧产物。
+- 风险、限制或尚未验证项：已运行 PowerShell 语法检查、Python 语法检查、PCD 打包；已启动最新时间戳目录的后端并验证 `http://127.0.0.1:8010/api/health` 和 `/api/tools`，浏览器验证页面直接进入 `PCD 转 PGM` 且左侧只有两个 PCD 工具。旧 `release/MoonToolBox-PCD.zip` 和旧正式目录仍可能被托盘或系统进程占用，用户应使用最新时间戳产物。
+
+## 2026-09-09 PCD 启动器命名与图标
+
+- 日期：2026-09-09
+- 任务目标：将 PCD 发行包根目录启动器改名为 `rostoolbox.exe`，主界面左上角显示 `rostoolbox`，并修复启动器 exe 未嵌入 ico 的问题。
+- 修改文件：`cpp/CMakeLists.txt`、`cpp/src/launcher/launcher.rc.in`、`frontend/src/components/Sidebar.vue`、`scripts/build_dist.ps1`、`scripts/build_installer.ps1`、`README.md`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：CMake 为 `moon_toolbox_launcher` 配置 Windows `.rc` 图标资源，优先使用 `assets/icons/runtime/setup.ico`，缺失时回退 `moontoolbox.ico`；PCD 打包时将启动器复制为 `rostoolbox.exe`；PCD 安装包快捷方式入口同步改为 `rostoolbox.exe`；前端 PCD profile 左上角品牌名改为 `rostoolbox`。
+- 风险、限制或尚未验证项：已重新运行 PCD 打包；根目录文件清单确认包含 `rostoolbox.exe`；`ExtractIconEx` 返回 1，确认 exe 内有图标资源；包内后端工具清单仍为 `pcd_map,pcd_tile`；临时端口浏览器验证确认页面标题和左上角品牌均为 `rostoolbox`，且默认进入 `PCD 转 PGM`。旧 `release/MoonToolBox-PCD.zip` 仍被进程占用，本次输出 `release/MoonToolBox-PCD-20260909-163335.zip`；普通前端产物已恢复为完整模式。
+
+## 2026-09-09 PCD 便携运行环境加固
+
+- 日期：2026-09-09
+- 任务目标：确认新电脑运行 PCD 包所需环境，并加固包内运行时，避免无 Python 或无 VC 运行库电脑无法启动。
+- 修改文件：`cpp/CMakeLists.txt`、`scripts/start_local.ps1`、`README.md`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：CMake 启用 MSVC 静态运行库，PCD CLI 和 `rostoolbox.exe` 不再依赖目标机安装 Visual C++ Redistributable；发行包启动脚本在检测到 `runtime/` 目录时只使用随包 `runtime/python/python.exe`，若随包 Python 不完整则明确报“发行包不完整”，避免误走系统 Python 和联网安装依赖。
+- 风险、限制或尚未验证项：已重新编译 `pcd_map_cli`、`pcd_tile_cli`、`moon_toolbox_launcher`；`dumpbin /DEPENDENTS` 验证三个 C++ exe 只依赖 Windows 系统 DLL；发行包内嵌 Python 已验证可导入 `fastapi/uvicorn/yaml/PIL/websockets/pystray/numpy/zeroconf`；发行包后端临时端口 `/api/health` 和 `/api/tools` 验证通过；已重新生成 `release/MoonToolBox-PCD.zip`，普通前端产物已恢复为完整模式。尚未在一台全新 Windows 机器上实机验证。
+
+## 2026-09-09
+
+- 任务目标：修复 PCD 临时发行包在微信目录等带空格路径下启动失败的问题。
+- 修改文件：`scripts/start_local.ps1`、`scripts/start_local.cmd`、`.agents/TASK_LOG.md`。
+- 主要变更：`start_local.ps1` 启动托盘时将 `tray_launcher.py` 作为带引号的完整参数传给内置 Python，避免路径被拆成 `E:\22\WeChat` 这类半截参数；同时改用 `python.exe` 配合隐藏窗口和日志重定向，保留可排障日志。`start_local.cmd` 为启动目录和 PowerShell 脚本路径补充引号，作为备用入口时同样支持带空格路径。
+- 验证结果：重新生成 `release/MoonToolBox-PCD.zip`，复制到 `C:\Users\Admin\AppData\Local\Temp\ros toolbox WeChat Files ...\MoonToolBox-PCD` 这类带空格路径后可启动；`/api/health` 返回 `ok`；`/api/tools` 仅返回 `PCD 转 PGM` 和 `PCD 切片`。随后运行普通 `frontend` 构建，恢复开发目录的完整模式前端产物。
+- 风险、限制或尚未验证项：未在对方真实电脑上远程实测；若对方只复制 exe 而没有完整 `runtime/python` 目录，仍会因包不完整启动失败。
+
+## 2026-09-09
+
+- 任务目标：降低 PCD 临时发行包后端日志误判，避免旧启动记录叠加成疑似重复报错。
+- 修改文件：`scripts/start_local.ps1`、`scripts/tray_launcher.py`、`.agents/TASK_LOG.md`。
+- 主要变更：`start_local.ps1` 每次启动前清空本次运行相关日志文件；`tray_launcher.py` 启动后端时用覆盖模式写入 `backend.out.log` 和 `backend.err.log`，避免多次启动记录追加在一起。这样用户打开日志时只看到当前运行的一组 Uvicorn 启动信息。
+- 验证结果：重新生成 `release/MoonToolBox-PCD.zip`，从发行目录临时使用 `18115` 端口启动，`/api/health` 返回 `ok`；`backend.err.log` 中 `Started server process` 计数为 1。随后运行普通 `frontend` 构建，恢复开发目录完整模式前端产物。
+- 风险、限制或尚未验证项：未在对方真实电脑上远程实测；若对方保留旧解压目录并继续运行旧脚本，仍可能看到追加的旧日志。
+
+## 2026-09-09
+
+- 任务目标：修复 PCD 临时发行包在后端已经启动时仍可能提示“后端启动超时”的问题。
+- 修改文件：`scripts/tray_launcher.py`、`scripts/start_local.ps1`、`.agents/TASK_LOG.md`。
+- 主要变更：`tray_launcher.py` 的健康检查改为使用 `ProxyHandler({})` 强制直连 `127.0.0.1`，避免系统代理干扰本机 `/api/health` 请求；健康检查超时时间从 1 秒放宽到 2 秒，启动等待次数从 60 次提升到 180 次；健康接口短暂不可达时补充检查本机端口连通性，减少 Uvicorn 已经运行但托盘误报超时。`start_local.ps1` 设置 `NO_PROXY/no_proxy=127.0.0.1,localhost`，让子进程也默认绕过本机代理。
+- 验证结果：重新生成 `release/MoonToolBox-PCD.zip`，从发行目录临时使用 `18116` 端口启动，`/api/health` 返回 `ok`，`tray_state.json` 写入托盘和后端 PID，`backend.err.log` 中 `Started server process` 计数为 1 且没有 timeout 文本。随后运行普通 `frontend` 构建，恢复开发目录完整模式前端产物。
+- 风险、限制或尚未验证项：未在对方真实电脑上远程实测；如果对方机器 8010 端口被其他程序占用，仍可能需要更换发行端口或退出占用程序。
+
+## 2026-09-09
+
+- 任务目标：修复 PCD 临时发行包在 Edge 中打开后黑屏的问题。
+- 修改文件：`backend/app/main.py`、`frontend/src/App.vue`、`scripts/tray_launcher.py`、`.agents/TASK_LOG.md`。
+- 主要变更：`tray_launcher.py` 打开浏览器时为首页追加 `_rt` 时间戳，避免 Edge 继续复用旧 `index.html` 进而引用历史 `bundle.js`；`backend/app/main.py` 为 HTML 入口设置 `no-store/no-cache`，新增 `/favicon.ico` 路由避免缺失图标产生 500；`frontend/src/App.vue` 对后端工具字段做字符串兜底，避免空值字段导致前端运行时崩溃。
+- 验证结果：发行包从临时端口启动后，`/?_rt=verify` 返回 200，响应头包含 no-cache，HTML 不引用 `bundle.js`，`/favicon.ico` 返回 200，`/api/tools` 仅返回 `pcd_map,pcd_tile`；使用 Codex 内置浏览器打开页面，页面标题为 `rostoolbox`，默认显示 `PCD 转 PGM`，左侧仅两个 PCD 工具，无黑屏。随后运行普通 `frontend` 构建，恢复开发目录完整模式前端产物。
+- 风险、限制或尚未验证项：未在对方真实电脑上远程实测；若对方继续使用旧解压目录或旧浏览器标签页，仍可能看到旧 `bundle.js`，需要删除旧目录并重新解压最新 zip 后从新地址打开。
+
+## 2026-09-09
+
+- 任务目标：彻底规避 PCD 临时发行包在外部机器上前端黑屏的问题。
+- 修改文件：`frontend/src/main.ts`、`frontend/src/PcdReleaseApp.vue`、`.agents/PROJECT_OVERVIEW.md`、`.agents/TASK_LOG.md`。
+- 主要变更：新增 PCD 发行包轻量前端 `PcdReleaseApp.vue`，只加载 `fetchSystemInfo/fetchTools/runTool` 和两个 PCD 工具表单；`main.ts` 根据 `VITE_ROS_TOOL_RELEASE_PROFILE=pcd` 动态加载轻量入口，避免 PCD 包执行完整工具箱的 `App.vue`、`ToolForm.vue`、ROS、Three、3D 查看器等依赖。这样外部机器即使完整工具箱某些依赖在浏览器里触发空值错误，也不会影响 PCD 临时包。
+- 验证结果：重新生成 `release/MoonToolBox-PCD.zip`，PCD 构建只转换 13 个前端模块，发行包 `frontend/dist` 仅包含 `index-DK9fqqXD.js`、`PcdReleaseApp-uZo0avMB.js` 和 CSS；zip 内无 `bundle.js`、无完整工具箱 `App-*`、无 `OrbitControls/Nav3DViewer/GlobalRelocalization` 资源。发行目录临时端口启动后 `/api/tools` 返回 `pcd_map,pcd_tile`，使用浏览器打开页面可正常渲染 `rostoolbox`、`PCD 转 PGM` 和 `PCD 切片`，无黑屏。
+- 风险、限制或尚未验证项：未在用户朋友的真实电脑上远程实测；如果对方仍看到 `bundle.js`，可判定没有运行本次 18:40 之后生成的 zip，或浏览器访问的是旧 8010 服务。
+
+## 2026-09-09｜撤销轻量 PCD 前端并改走 IExpress 安装包
+
+- 任务目标：用户反馈上一轮临时前端入口导致基础功能异常，要求丢掉该改动，并评估改走 exe 安装包。
+- 修改文件：
+  - `frontend/src/main.ts`
+  - `frontend/src/PcdReleaseApp.vue`
+  - `scripts/install_pcd_payload.ps1`
+  - `scripts/build_iexpress_installer.ps1`
+  - `scripts/build_installer_pcd_iexpress.cmd`
+  - `.agents/PROJECT_OVERVIEW.md`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - 已恢复前端主入口为原始 `App.vue`，删除临时 `PcdReleaseApp.vue`，避免影响原本完整工具箱界面。
+  - 新增 Windows IExpress 自解压安装包流程，生成 `release/rostoolbox-pcd-setup.exe`。
+  - 安装 payload 默认安装到 `%LOCALAPPDATA%/MoonToolBox PCD`，创建桌面与开始菜单 `rostoolbox` 快捷方式并启动 `rostoolbox.exe`。
+  - 修复 payload 脚本目录解析，使用 `$PSScriptRoot` 定位随安装器解压出的 `MoonToolBox-PCD.zip`。
+  - 为 payload 增加测试参数 `-InstallDir`、`-SkipShortcuts`、`-SkipLaunch`，便于验证安装复制流程且不影响正式安装默认行为。
+- 验证：
+  - 已重新生成 `release/rostoolbox-pcd-setup.exe`。
+  - 已用带空格的临时路径验证 payload 能解压并复制 `rostoolbox.exe`、`runtime/python/python.exe`、后端、前端 dist 与模块配置。
+  - 已重新执行普通前端 `npm run build`，恢复本机完整前端 dist。
+- 风险与限制：
+  - 本机工具层直接执行最终安装 exe 曾被系统策略拒绝创建进程，因此未在当前会话中完整点击运行安装器；已验证安装器内使用的 payload 安装逻辑。
+  - IExpress 安装包未签名，其他电脑首次运行可能出现 Windows SmartScreen 提示。
+
+## 2026-09-09｜默认打包改为 PCD-only 并裁剪非 PCD 代码
+
+- 任务目标：用户放弃安装包路线，要求沿原有打包方式默认只打包 PCD 转 PGM 和 PCD 切片，其他模块不显示，能不打包的代码也不进入发行包。
+- 修改文件：
+  - `scripts/build_dist.ps1`
+  - `scripts/build_installer.ps1`
+  - `backend/app/api/routes.py`
+  - `backend/app/services/cpp_runner.py`
+  - `frontend/src/App.vue`
+  - `frontend/src/components/Sidebar.vue`
+  - `frontend/src/env.d.ts`
+  - `README.md`
+  - `.agents/PROJECT_OVERVIEW.md`
+  - `.agents/TASK_LOG.md`
+- 主要变更：
+  - `build_dist.ps1` 和 `build_installer.ps1` 默认 profile 改为 `pcd`；需要完整包时显式传 `-Profile full`。
+  - PCD 默认发行包继续写入独立 `data/tool_modules.json`，只启用 `pcd_map` 和 `pcd_tile`。
+  - PCD 包只收录 `pcd_map_cli.exe` 和 `pcd_tile_cli.exe`，并保留根目录 `rostoolbox.exe` 启动器。
+  - PCD 包复制后删除非 PCD 后端 service：浏览器桥接、costmap、全局重定位、MTSlash、导航离线地图、导航录制、网络扫描、ROS 数据源和运行参数服务。
+  - PCD 包删除非 PCD 前端异步 chunk：全局重定位、导航 3D、ROS websocket/OrbitControls 等独立构建产物。
+  - 后端路由和 `cpp_runner.py` 改为懒加载非 PCD 服务，保证 PCD 包删除这些文件后仍可启动。
+  - 撤销前端 PCD 特殊 UI 逻辑，普通首页、左侧导航和品牌行为不再因打包 profile 被强制改写。
+- 验证：
+  - `backend/app/api/routes.py` 与 `backend/app/services/cpp_runner.py` 已通过 `py_compile`。
+  - `frontend` 已通过 `npm run build`。
+  - 已执行默认 `scripts/build_dist.cmd`，输出 `release/MoonToolBox-PCD` 与 `release/MoonToolBox-PCD.zip`。
+  - 验包确认 C++ exe 仅有 `pcd_map_cli.exe`、`pcd_tile_cli.exe`；后端 service 仅保留 PCD 必需文件；前端 assets 仅保留主入口 JS/CSS；包内后端导入返回工具列表 `['pcd_map', 'pcd_tile']`。
+- 风险与限制：
+  - 前端主入口 bundle 仍包含通用框架和部分表单逻辑；要做到完全按工具源码级拆包，需要进一步把 `ToolForm.vue` 拆成按工具动态加载的页面模块。
+  - 当前验证未启动完整托盘流程，只验证了构建、包内容和后端导入工具清单。
+
+## 2026-09-09｜排查 PCD 包外部电脑黑屏 indexOf(null)
+
+- 任务目标：用户反馈本机不报错、其他电脑打开 PCD 包黑屏，要求先查清原因，不继续打包。
+- 修改文件：
+  - `frontend/src/components/ToolForm.vue`
+  - `scripts/build_dist.ps1`
+  - `.agents/PROJECT_OVERVIEW.md`
+  - `.agents/TASK_LOG.md`
+- 主要结论：
+  - 当前本机 8010 进程来自 `%LOCALAPPDATA%/MoonToolBox PCD` 旧安装目录，不是最新 `release/MoonToolBox-PCD`；该旧目录仍返回旧 HTML 和旧 `index-BtUkf8Vx.js`。
+  - `null.indexOf` 的压缩代码位置对应 `roslib` 依赖带入的 `@xmldom/xmldom` XML 解析器，表现为有代码把 `null` 当 XML 字符串解析。
+  - 根因是 `ToolForm.vue` 顶部静态导入 `liveAdapter.ts`，使 PCD 首屏即加载 `roslib/@xmldom`，即使 PCD 包未启用 ROS 导航工具。
+- 主要变更：
+  - 将 `ToolForm.vue` 对 `createRosLiveAdapter/createSharedRosLiveAdapter/getSharedRosSessionStats` 的静态运行时导入改为动态导入，仅在 ROS 导航相关功能实际连接时加载。
+  - PCD 打包清理规则新增删除 `liveAdapter-*.js`，避免禁用 ROS 功能的 PCD 包携带该异步 chunk。
+- 验证：
+  - 已运行 `backend/app/api/routes.py` 与 `backend/app/services/cpp_runner.py` 的 `py_compile`。
+  - 已运行 `frontend npm run build`，构建通过。
+  - 构建后主入口 `index-BF56sdFm.js` 从约 460KB 降到约 207KB，`liveAdapter-_z-UpUPI.js` 成为独立异步 chunk。
+  - 主入口 bundle 中已确认不包含 `DOMParser/fromExtendedJSON/BSON Regex/xmldom/parseFromString`；这些代码只存在于 `liveAdapter` 异步 chunk。
+- 风险与限制：
+  - 本次按用户要求未重新执行发行打包。
+  - 未在外部干净电脑实机验证；需要用下一次新包确认黑屏是否消失。

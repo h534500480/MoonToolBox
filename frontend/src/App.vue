@@ -25,12 +25,35 @@ const summary = ref("正在加载工具...");
 const sections = ref<ToolSection[]>(defaultSections);
 const sectionAssignments = ref<Record<string, string>>({});
 const favoriteKeys = ref<string[]>([]);
-const expandedSections = ref<string[]>(["all", "favorites", "mapping", "network", "perception", "entertainment", "other"]);
+const expandedSections = ref<string[]>(defaultSections.map((section) => section.key));
 const preferencesLoaded = ref(false);
 const themeKey = ref("blue");
 const localIp = ref("127.0.0.1");
 const resultData = ref<Record<string, any>>({});
 let saveTimer: number | undefined;
+
+function safeText(value: unknown, fallback = "") {
+  return typeof value === "string" ? value : fallback;
+}
+
+function normalizeTool(rawTool: Partial<ToolDefinition>): ToolDefinition {
+  return {
+    key: safeText(rawTool.key),
+    title: safeText(rawTool.title, safeText(rawTool.key, "未命名工具")),
+    subtitle: safeText(rawTool.subtitle),
+    description: safeText(rawTool.description),
+    primary_action: safeText(rawTool.primary_action, "运行"),
+    secondary_action: safeText(rawTool.secondary_action, "选择"),
+    fields: Array.isArray(rawTool.fields)
+      ? rawTool.fields.map((field) => ({
+          key: safeText(field.key),
+          label: safeText(field.label, safeText(field.key, "字段")),
+          value: safeText(field.value),
+          placeholder: safeText(field.placeholder)
+        }))
+      : []
+  };
+}
 
 const selectedTool = computed(() => tools.value.find((tool) => tool.key === selectedKey.value) ?? null);
 
@@ -84,7 +107,7 @@ async function loadPreferences() {
 }
 
 async function loadTools() {
-  tools.value = await fetchTools();
+  tools.value = (await fetchTools()).map((tool) => normalizeTool(tool));
   const mergedAssignments = { ...sectionAssignments.value };
   tools.value.forEach((tool) => {
     if (tool.key === "network_scan" && localIp.value) {
@@ -179,6 +202,10 @@ function handleToggleSection(sectionKey: string) {
   expandedSections.value = [...expandedSections.value, sectionKey];
 }
 
+function handleSelectHome() {
+  selectedKey.value = "home";
+}
+
 function handleSelectTool(toolKey: string) {
   selectedKey.value = toolKey;
   const tool = tools.value.find((item) => item.key === toolKey);
@@ -250,7 +277,7 @@ onMounted(async () => {
       :favorite-keys="favoriteKeys"
       :expanded-sections="expandedSections"
       @select="handleSelectTool"
-      @select-home="selectedKey = 'home'"
+      @select-home="handleSelectHome"
       @assign-section="handleAssignSection"
       @toggle-favorite="handleToggleFavorite"
       @toggle-section="handleToggleSection"
