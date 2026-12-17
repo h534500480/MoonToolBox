@@ -1,5 +1,8 @@
 <!-- 功能说明：platform 候选点工作台，补齐点组拖动、姿态编辑、锁定及真实导出。 -->
 <script setup lang="ts">
+import { useProgressLog } from "../composables/useProgressLog";
+import LogOutput from "../components/LogOutput.vue";
+import HelpHint from "../components/HelpHint.vue";
 import { ref } from "vue";
 import {
   Settings,
@@ -17,7 +20,6 @@ import {
   X,
 } from "@lucide/vue";
 import PlatformLauncher from "../components/PlatformLauncher.vue";
-import GlassDrawer from "../components/GlassDrawer.vue";
 import { useRelocalizationController } from "../composables/useRelocalizationController";
 import type { ToolDefinition } from "../types";
 const props = defineProps<{
@@ -83,7 +85,9 @@ const {
   openOutputDir,
   runScaffold,
 } = useRelocalizationController(props, emit);
-const settingsOpen = ref(true);
+const sceneLog = useProgressLog(() => sceneMessage.value);
+const exportLog = useProgressLog(() => exportMessage.value);
+const settingsOpen = ref(!window.matchMedia("(max-width: 700px)").matches);
 const sectionLabels: Record<string, string> = {
   map: "离线配置 · 地图加载",
   candidate_sampling: "离线配置 · 候选点采样",
@@ -94,7 +98,7 @@ const sectionLabels: Record<string, string> = {
 };
 </script>
 <template>
-  <main class="relocalization-workspace">
+  <main class="relocalization-workspace" :class="{ 'show-params': settingsOpen }">
     <div class="scene-fill">
       <section class="panel global-relocalization-view-panel">
         <div class="global-relocalization-stage">
@@ -221,7 +225,6 @@ const sectionLabels: Record<string, string> = {
           </div>
         </div>
         <div class="nav-viewer-footer">
-          <span class="nav-viewer-status">{{ sceneMessage }}</span>
           <span class="nav-viewer-status">候选 {{ activeCandidateCount }}</span>
           <span class="nav-viewer-status">人工 {{ manualCandidateCount }}</span>
           <span class="nav-viewer-status">锁定 {{ lockedCandidateCount }}</span>
@@ -238,7 +241,7 @@ const sectionLabels: Record<string, string> = {
       <div class="reloc-heading">
         <strong>全局重定位候选点</strong
         ><small>{{
-          demo ? "演示场景 · 加载 PCD 开始审核" : "离线点云 · 候选点审核"
+          demo ? "演示场景" : "离线点云 · 候选点审核"
         }}</small>
       </div>
     </div>
@@ -251,7 +254,7 @@ const sectionLabels: Record<string, string> = {
     </button>
     <aside class="glass-panel candidate-panel">
       <header>
-        <strong>候选点审核</strong
+        <strong>候选点审核<HelpHint label="候选点审核" text="拖动场景中的候选点标记移动点组；锁定点不会移动。" /></strong
         ><span class="glass-chip">{{ candidates.length }}</span>
       </header>
       <div class="segmented">
@@ -292,9 +295,6 @@ const sectionLabels: Record<string, string> = {
           <Scan :size="13" />
         </button>
       </div>
-      <small class="feedback"
-        >拖动场景中的候选点标记移动点组；锁定点不会移动。</small
-      >
       <details v-if="interactionMode === 'add'" open>
         <summary>人工补点</summary>
         <label class="field"
@@ -318,10 +318,7 @@ const sectionLabels: Record<string, string> = {
       <section class="panel global-relocalization-list-panel">
         <div class="section-head">
           <div>
-            <div class="result-title">候选点列表</div>
-            <div class="section-subtitle">
-              显示 auto / manual_added / locked 状态和观测质量指标。
-            </div>
+            <div class="result-title">候选点列表<HelpHint label="候选点列表" text="加载 candidates.csv 或 candidates.npy 后，可查看 auto / manual_added / locked 状态和观测质量指标。" /></div>
           </div>
           <div class="status-pill success">加载 {{ loadedCandidateCount }}</div>
         </div>
@@ -372,7 +369,7 @@ const sectionLabels: Record<string, string> = {
             >
           </button>
           <div v-if="candidates.length === 0" class="section-empty">
-            加载 candidates.csv 或 candidates.npy 后显示候选点。
+            暂无候选点
           </div>
         </div>
       </section>
@@ -381,10 +378,7 @@ const sectionLabels: Record<string, string> = {
         <section class="panel global-relocalization-selected-panel">
           <div class="section-head">
             <div>
-              <div class="result-title">选中点位</div>
-              <div class="section-subtitle">
-                可编辑 yaw / z / roll / pitch；人工点支持 yaw_expand_deg。
-              </div>
+              <div class="result-title">选中点位<HelpHint label="选中点位" text="可编辑 yaw / z / roll / pitch；人工点支持 yaw_expand_deg。" /></div>
             </div>
           </div>
           <div class="candidate-detail-list">
@@ -459,11 +453,7 @@ const sectionLabels: Record<string, string> = {
         <section class="panel global-relocalization-trash-panel">
           <div class="section-head">
             <div>
-              <div class="result-title">删除规则 / 回收站</div>
-              <div class="section-subtitle">
-                删除自动点会写入 deletions.candidate_ids；删除区域会写入
-                deletions.regions。
-              </div>
+              <div class="result-title">删除规则 / 回收站<HelpHint label="删除规则 / 回收站" text="删除自动点会写入 deletions.candidate_ids；删除区域会写入 deletions.regions。" /></div>
             </div>
             <button
               class="secondary-btn small"
@@ -513,7 +503,7 @@ const sectionLabels: Record<string, string> = {
     <div class="platform-bottom-left">
       <button class="glass pill-button" @click="setAxisView('home')">
         <RotateCcw :size="13" />重置视角</button
-      ><span>{{ sceneMessage }}</span>
+      ><LogOutput v-if="sceneLog" class="progress-log-compact" label="候选点操作日志" :text="sceneLog" follow />
     </div>
     <button
       class="primary-btn confirm-candidates"
@@ -522,7 +512,7 @@ const sectionLabels: Record<string, string> = {
     >
       <Check :size="15" />{{ loading ? "生成中…" : "确认候选点" }}
     </button>
-    <aside v-show="settingsOpen" class="glass-panel reloc-params">
+    <Transition name="panel"><aside v-show="settingsOpen" class="glass-panel reloc-params">
       <header>
         <strong>离线生成参数</strong
         ><button
@@ -640,18 +630,17 @@ const sectionLabels: Record<string, string> = {
         </details>
         <details v-for="section in configSections" :key="section">
           <summary>{{ sectionLabels[section] || section }}</summary>
-          <label
+          <div
             v-for="field in configFields.filter(
               (item) => item.section === section,
             )"
             :key="configKey(field)"
             class="field"
-            ><span :title="field.help"
-              >{{ field.label }} <span class="param-help-icon">?</span></span
-            ><input
+            ><span><label :for="'reloc-' + configKey(field)">{{ field.label }}</label><HelpHint v-if="field.help" :label="field.label" :text="field.help" /></span>
+            <input :id="'reloc-' + configKey(field)"
               v-model="configValues[configKey(field)]"
               class="text-field"
-            /><small>{{ field.help }}</small></label
+            /></div
           >
         </details>
         <details>
@@ -659,29 +648,23 @@ const sectionLabels: Record<string, string> = {
           <section class="panel global-relocalization-export-panel">
             <div class="section-head">
               <div>
-                <div class="result-title">导出预览</div>
-                <div class="section-subtitle">
-                  CSV 预览用于人工检查；最终在线兼容仍由离线工具生成
-                  candidates.npy/descriptors.npy/ring_keys.npy。
-                </div>
+                <div class="result-title">导出预览<HelpHint label="导出预览" text="点击“刷新 CSV 预览”更新数据。CSV 预览用于人工检查；最终在线兼容仍由离线工具生成 candidates.npy/descriptors.npy/ring_keys.npy。" /></div>
               </div>
             </div>
             <pre class="logs export-preview">{{
-              exportPreview || "点击“刷新 CSV 预览”后显示。"
+              exportPreview || "暂无 CSV 预览"
             }}</pre>
-            <div class="section-subtitle export-message">
-              {{ exportMessage }}
-            </div>
             <pre class="logs manual-yaml-preview">{{ manualYamlPreview }}</pre>
           </section>
         </details>
         <details open>
           <summary>执行输出</summary>
           <p>{{ summary }}</p>
-          <pre class="logs">{{ logs.join("\n") }}</pre>
-          <p class="feedback">{{ exportMessage }}</p>
+          <progress v-if="loading" class="job-progress" aria-label="正在生成候选点" />
+          <LogOutput label="执行输出" :text="logs.join('\n') || '等待执行任务。'" follow />
+          <LogOutput v-if="exportLog" class="progress-log-compact" label="候选点导出日志" :text="exportLog" follow />
         </details>
       </div>
-    </aside>
+    </aside></Transition>
   </main>
 </template>

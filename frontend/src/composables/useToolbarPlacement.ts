@@ -2,7 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, type Ref } from "vue";
 import { placeViewToolbar, type ToolbarPlacement, type UiRect } from "../lib/toolbarPlacement";
 
-const OBSTACLES = ".monitor-dock,.topics-drawer,.nav-side-tools,.pose-widget,.task-sidebar,.task-details,.mapping-source-panel,.mapping-output-panel,.platform-toolbelt,.task-controls,.mapping-control-bar,.workspace-mode-switch,.status-hud,.platform-top-left";
+const OBSTACLES = ".settings-button,.monitor-dock,.topics-drawer,.nav-side-tools,.pose-widget,.task-connection,.task-execution,.task-sidebar,.task-protocol-float,.nav-offline-clip-widget,.task-details,.mapping-source-panel,.mapping-output-panel,.platform-toolbelt,.task-controls,.mapping-control-bar,.workspace-mode-switch,.status-hud,.platform-top-left";
 
 export function useToolbarPlacement(workspace: Ref<HTMLElement | undefined>, toolbar: Ref<HTMLElement | undefined>) {
   const placement = ref<ToolbarPlacement>({ left: 20, top: 20, layout: "row", axisVisible: true });

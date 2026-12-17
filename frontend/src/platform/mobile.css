@@ -4,18 +4,22 @@ html[data-interaction="touch"] button {
 }
 html[data-compact="true"] .navigation-workspace,
 html[data-compact="true"] .relocalization-workspace {
+  --workspace-header-top: 8px;
+  --side-tool-width: 42px;
   min-height: 0;
   height: 100dvh;
 }
+html[data-compact="true"] .navigation-task-ui {
+  --task-panel-inset: 10px;
+  --task-heading-height: 36px;
+}
 html[data-compact="true"] .task-details > header {
   position: sticky;
-  top: -12px;
+  top: calc(-1 * var(--task-panel-inset));
   z-index: 2;
   background: #ece8dd;
 }
 html[data-compact="true"] .platform-top-left {
-  top: 8px;
-  left: 10px;
   gap: 4px;
 }
 html[data-compact="true"] .status-hud {
@@ -31,8 +35,10 @@ html[data-compact="true"] .status-hud strong {
 html[data-compact="true"] .status-hud small {
   font-size: 9px;
 }
-html[data-compact="true"] .navigation-task-ui.has-selection .task-sidebar {
-  display: none;
+html[data-compact="true"] .navigation-task-ui.has-selection :is(.task-sidebar, .task-protocol-float) {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
 }
 html[data-compact="true"] .task-sidebar,
 html[data-compact="true"] .task-details {
@@ -111,7 +117,7 @@ html[data-compact="true"] .platform-bottom-left > span {
   display: none;
 }
 html[data-compact="true"] .workspace-mode-switch {
-  top: 18px;
+  top: var(--workspace-header-top);
 }
 html[data-compact="true"] .workspace-mode-switch button {
   padding: 7px 12px;
@@ -213,7 +219,7 @@ html[data-compact="true"] .nav-topic-panels-grid.compact {
   overflow: auto;
 }
 html[data-compact="true"] .topics-drawer {
-  right: 54px;
+  right: var(--side-drawer-right);
   padding: 10px;
   overflow: auto;
 }
@@ -239,7 +245,6 @@ html[data-compact="true"] .topics-drawer.custom-command-panel > small {
 }
 html[data-compact="true"] .nav-side-tools {
   top: var(--mobile-panel-top);
-  right: 8px;
   padding: 3px;
 }
 html[data-compact="true"] .platform-toolbelt {
@@ -250,7 +255,7 @@ html[data-compact="true"] .platform-toolbelt {
   flex-wrap: wrap;
 }
 html[data-compact="true"] .task-sidebar {
-  padding: 10px;
+  padding: var(--task-panel-inset);
   gap: 8px;
   overflow: auto;
 }
@@ -348,19 +353,45 @@ html[data-compact="true"] .card-hover-actions {
 @media (max-width: 700px) {
   html[data-compact="true"] {
     --mobile-panel-width: min(290px, calc(100vw - 76px));
-    --mobile-panel-top: 124px;
+    --mobile-panel-top: 146px;
     --mobile-panel-bottom: 138px;
   }
+  html[data-compact="true"] .task-details,
+  html[data-compact="true"] .reloc-params {
+    left: var(--workspace-edge);
+    right: auto;
+  }
+  html[data-compact="true"] .monitor-dock {
+    transition: opacity var(--panel-duration) ease, visibility var(--panel-duration);
+  }
   html[data-compact="true"]
-    .navigation-workspace:has(.topics-drawer)
+    .navigation-workspace:has(.topics-drawer:not(.popover-leave-active))
     .monitor-dock {
+    opacity: 0;
+    pointer-events: none;
     visibility: hidden;
   }
   html[data-compact="true"] .workspace-mode-switch {
-    top: 78px;
+    top: 92px;
+    left: var(--workspace-edge);
+    right: auto;
+    transform: none;
   }
   html[data-compact="true"] .pose-widget {
-    bottom: 64px;
+    bottom: 70px;
+  }
+  html[data-compact="true"] .task-controls {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: calc(100% - 24px);
+    gap: 3px;
+  }
+  html[data-compact="true"] .task-controls button {
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+    padding: 3px 1px;
+    white-space: nowrap;
   }
   html[data-compact="true"] .platform-toolbelt,
   html[data-compact="true"] .mapping-control-bar {
@@ -383,5 +414,47 @@ html[data-compact="true"] .card-hover-actions {
     .mapping-workspace.show-output
     .mapping-source-panel {
     display: none;
+  }
+}
+
+/* 鼠标窗口缩窄时也给底部操作、连接状态和位姿卡各留一行或一列。 */
+@media (max-width: 1000px) {
+  html[data-layout="desktop"] .platform-toolbelt {
+    left: var(--workspace-edge);
+    bottom: 20px;
+    transform: none;
+  }
+}
+@media (max-width: 700px) {
+  html[data-layout="desktop"] .navigation-workspace .pose-widget {
+    right: var(--workspace-edge);
+    bottom: 72px;
+    width: min(225px, 54%);
+  }
+  html[data-layout="desktop"] .task-connection {
+    left: var(--workspace-edge);
+    bottom: 72px;
+    max-width: calc(46% - 2 * var(--workspace-edge) - 8px);
+    transform: none;
+  }
+  html[data-layout="desktop"] .task-controls {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: calc(100% - 2 * var(--workspace-edge));
+  }
+  html[data-layout="desktop"] .task-controls button {
+    flex-direction: column;
+    padding: 3px 1px;
+    white-space: nowrap;
+  }
+  html[data-layout="desktop"] .task-sidebar:not(.collapsed),
+  html[data-layout="desktop"] .monitor-dock {
+    bottom: 186px;
+  }
+  html[data-layout="desktop"] .topics-drawer {
+    bottom: 186px;
+  }
+  html[data-layout="desktop"] .task-details {
+    max-height: calc(100% - var(--workspace-panel-top) - 186px);
   }
 }

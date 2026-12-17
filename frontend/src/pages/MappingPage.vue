@@ -1,5 +1,7 @@
 <!-- 功能说明：复刻 platform 地图工具页布局，接通参数、预扫描、执行和真实输出预览。 -->
 <script setup lang="ts">
+import LogOutput from "../components/LogOutput.vue";
+import HelpHint from "../components/HelpHint.vue";
 import { computed, reactive, ref, watch, onMounted, onBeforeUnmount } from "vue";
 import {
   ArrowLeft,
@@ -184,13 +186,11 @@ function submit() {
           ><component :is="map ? Map : Layers" :size="22"
         /></span>
         <div>
-          <h1>{{ tool.title }}</h1>
-          <p>{{ tool.subtitle }}</p>
+          <h1>{{ tool.title }}<HelpHint :label="tool.title" :text="[tool.subtitle, tool.description].filter(Boolean).join(' · ')" /></h1>
         </div>
         <button class="primary-btn" :disabled="loading" @click="submit">
           <Play :size="14" />{{ loading ? "执行中…" : tool.primary_action }}
         </button>
-        <p class="description">{{ tool.description }}</p>
       </section>
       <form @submit.prevent="submit">
         <section
@@ -255,12 +255,11 @@ function submit() {
         </div>
       </form>
       <section v-if="!map" class="glass-strong mapping-group pct-generate-panel">
-        <h2><Layers :size="15" />PCT 层析 pickle<i /></h2>
-          <p class="section-subtitle">使用后端内置的 PCT CPU 或 CUDA 层析算法。输入沿用上方 PCD 文件或切片目录；结果写入输出目录的 pct/tomogram.pickle，不修改机器人地图。</p>
+        <h2><Layers :size="15" />PCT 层析 pickle<HelpHint label="PCT 层析 pickle" text="使用后端内置的 PCT CPU 或 CUDA 层析算法。输入沿用上方 PCD 文件或切片目录；结果写入输出目录的 pct/tomogram.pickle，不修改机器人地图。" /><i /></h2>
         <div class="mapping-actions">
           <button type="button" :disabled="pctJob?.status === 'running'" @click="browseTileDirectory"><FolderOpen :size="13" />选择 PCD 切片目录</button>
         </div>
-          <div class="pct-mode-row"><span>{{ field('backend').label }}</span><PlatformSelect
+          <div class="pct-mode-row"><span>{{ field('backend').label }}<HelpHint label="计算模式" text="CPU 模式使用本项目编译的原生层析库；CUDA 模式另需匹配驱动的 CuPy。两种模式均需 NumPy/Open3D，在后端本机生成，不通过 ROS 下发。" /></span><PlatformSelect
             :model-value="values.backend" :disabled="pctJob?.status === 'running'" label="PCT 层析计算模式"
             :options="[{ value: 'cpu', label: 'CPU（默认）' }, { value: 'cuda', label: 'CUDA GPU' }]"
             @update:model-value="values.backend = String($event)" /></div>
@@ -276,9 +275,9 @@ function submit() {
         <div class="mapping-actions"><button class="primary-btn" type="button" :disabled="pctBusy || pctJob?.status === 'running'" @click="generatePct">
           <Play :size="14" />{{ pctBusy ? '启动中…' : '生成 PCT pickle' }}</button>
           <button v-if="pctJob?.status === 'running'" type="button" @click="stopPct">取消生成</button></div>
-          <p class="section-subtitle">CPU 模式使用本项目编译的原生层析库；CUDA 模式另需匹配驱动的 CuPy。两种模式均需 NumPy/Open3D，在后端本机生成，不通过 ROS 下发。</p>
         <p v-if="pctJob && pctJob.status !== 'idle'" class="feedback" role="status">{{ pctJob.message }}<br />{{ pctJob.output_path }}</p>
-        <pre v-if="pctJob?.logs.length" class="logs">{{ pctJob.logs.join('\n') }}</pre>
+        <progress v-if="pctBusy || pctJob?.status === 'running'" class="job-progress" aria-label="正在生成 PCT" />
+        <LogOutput v-if="pctJob?.logs.length" label="PCT 生成日志" :text="pctJob.logs.join('\n')" follow />
       </section>
       <p v-if="feedback" class="feedback" role="alert">{{ feedback }}</p>
       <section v-if="preview" class="glass-strong mapping-group">
@@ -295,9 +294,8 @@ function submit() {
           </button>
         </h2>
         <p v-if="summary">{{ summary }}</p>
-        <pre class="logs">{{
-          logs.length ? logs.join("\n") : "等待执行任务。"
-        }}</pre>
+        <progress v-if="loading" class="job-progress" aria-label="任务执行中" />
+        <LogOutput label="运行输出" :text="logs.length ? logs.join('\n') : '等待执行任务。'" follow />
         <template v-if="map && resultData.pgm_path"
           ><div class="mapping-stats">
             <span

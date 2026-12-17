@@ -1,5 +1,7 @@
 <!-- 功能说明：导航测试页可折叠诊断小窗列表，按话题类型显示趋势线、状态卡片和关键指标。 -->
 <script setup lang="ts">
+import LogOutput from "./LogOutput.vue";
+import HelpHint from "./HelpHint.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import {
   ChevronDown,
@@ -1555,7 +1557,7 @@ function appendRecordedEntry(
 }
 
 function recordingEntriesForDisplay(recording: PanelRecordingState) {
-  return recording.entries.slice(0, maxRecordedEntriesForDisplay);
+  return recording.entries.slice(0, maxRecordedEntriesForDisplay).reverse();
 }
 
 function mergeRecordedMetricSeries(
@@ -2446,7 +2448,7 @@ onBeforeUnmount(() => {
             class="nav-recording-log-block"
           >
             <div class="nav-panel-recorded-title">
-              录制内容
+              <strong>录制内容<HelpHint label="录制内容" :text="`界面展示最新 ${maxRecordedEntriesForDisplay} 条，停止录制后保存文件仍包含全部消息。`" /></strong>
               <span
                 >{{ panelRecording(panel.id).startedAtText }} ->
                 {{
@@ -2457,20 +2459,8 @@ onBeforeUnmount(() => {
                 }}</span
               >
             </div>
-            <pre class="logs nav-panel-pretty nav-recording-log">{{
-              recordingEntriesForDisplay(panelRecording(panel.id)).join("\n\n")
-            }}</pre>
-            <div
-              v-if="
-                panelRecording(panel.id).entries.length >
-                maxRecordedEntriesForDisplay
-              "
-              class="section-subtitle"
-            >
-              当前界面仅展示最新
-              {{ maxRecordedEntriesForDisplay }}
-              条，停止录制后保存文件仍包含全部消息。
-            </div>
+            <LogOutput class="nav-panel-pretty nav-recording-log" label="话题录制日志"
+              :text="recordingEntriesForDisplay(panelRecording(panel.id)).join('\n\n')" follow />
           </div>
         </div>
       </article>

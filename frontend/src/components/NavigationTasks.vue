@@ -1,5 +1,8 @@
 <!-- 功能说明：导航任务侧栏与点位草稿编辑；本地任务和真实执行状态分离。 -->
 <script setup lang="ts">
+import LogOutput from "./LogOutput.vue";
+import { useProgressLog } from "../composables/useProgressLog";
+import HelpHint from "./HelpHint.vue";
 import {
   computed,
   ref,
@@ -69,6 +72,7 @@ const props = defineProps<{
   protocol?: NavigationProtocol;
   pctHeightSource?: string;
   pctMapLoaded?: boolean;
+  plannerRightInset: number;
 }>();
 const emit = defineEmits<{
   picking: [value: boolean];
@@ -78,33 +82,18 @@ const emit = defineEmits<{
 const poseHelperHint =
   "拖动箭头或平面移动；红、绿、蓝圆环分别绕 X、Y、Z 轴旋转。";
 const storageKey = "ros-platform.navigation-tasks.v1";
-const mapHintPreferenceKey = "ros-platform.navigation-map-hint.dismissed";
 const mapHint = "在地图上按下并拖动设置方向，松开后可移动、旋转或修改坐标。";
 const transientMessages = new Set([
-  mapHint,
   "任务已创建，请设置第一个点位。",
   "当前没有可用的真实机器人位姿，请连接定位数据或在地图上打点。",
 ]);
-let mapHintShown = false;
-let mapHintDisabled = false;
 let messageTimer: ReturnType<typeof setTimeout> | undefined;
 const tasks = ref<NavigationTask[]>([]),
   selectedId = ref(""),
   message = ref("");
 /** 短提示在新操作前关闭；捕获阶段不干扰本次操作产生的新提示。 */
-function dismissTransientMessage(event: Event) {
-  if ((event.target as Element | null)?.closest?.("[data-dismiss-map-hint]"))
-    return;
+function dismissTransientMessage() {
   if (transientMessages.has(message.value)) message.value = "";
-}
-function disableMapHint() {
-  mapHintDisabled = true;
-  message.value = "";
-  try {
-    localStorage.setItem(mapHintPreferenceKey, "true");
-  } catch (error) {
-    message.value = `无法保存“不再提示”设置，本次页面内仍生效：${(error as Error).message}`;
-  }
 }
 watch(
   message,
@@ -115,13 +104,6 @@ watch(
         message.value = "";
       }, 2000);
     }
-  },
-  { flush: "sync" },
-);
-watch(
-  selectedId,
-  () => {
-    mapHintShown = false;
   },
   { flush: "sync" },
 );
@@ -152,6 +134,7 @@ const collapsed = ref(false),
   filesOpen = ref(false),
   picking = ref(false);
 const sidebarElement = ref<HTMLElement | null>(null);
+const detailsPanel = ref<HTMLElement | null>(null);
 const protocolExpanded = ref(false);
 const protocolNarrow = ref(false);
 const protocolPlacement = ref<Record<string, string>>({});
@@ -161,19 +144,19 @@ function updateProtocolPlacement() {
   const sidebar = sidebarElement.value;
   if (!sidebar || collapsed.value || !props.active) return;
   const rect = sidebar.getBoundingClientRect();
-  const sideRoom = window.innerWidth - rect.right - 22;
+  const sideRoom = window.innerWidth - props.plannerRightInset - rect.right - 10;
   const narrow = sideRoom < 185;
   protocolNarrow.value = narrow;
   const left = narrow ? rect.left : rect.right + 10;
-  const top = narrow ? rect.top : rect.top + 10;
+  const top = rect.top;
   protocolPlacement.value = {
     left: `${Math.round(left)}px`,
-    top: `${Math.round(top)}px`,
+    top: `${top}px`,
     width: `${Math.round(narrow ? rect.width : Math.min(230, sideRoom))}px`,
     maxHeight: `${Math.max(120, Math.round(window.innerHeight - top - 18))}px`,
   };
 }
-watch([collapsed, () => props.active], async () => {
+watch([collapsed, () => props.active, () => props.plannerRightInset], async () => {
   await nextTick();
   updateProtocolPlacement();
 });
@@ -191,7 +174,6 @@ function chooseCommandPreset(value: string | boolean) {
   persistMapDraft();
 }
 const pointSection = ref<HTMLElement | null>(null);
-const detailsPanel = ref<HTMLElement | null>(null);
 const editorSection = ref<HTMLElement | null>(null);
 /** 列表与详情面板分别滚动，避免定位点位时把已露出的保存按钮带走。 */
 watch(
@@ -262,6 +244,7 @@ const runner = new NavigationRunner(
   props.pointActionExecutor,
 );
 const execution = ref({ ...runner.state });
+const executionLog = useProgressLog(() => execution.value.message, () => execution.value.runId);
 const running = computed(() => isRunActive(execution.value));
 const locked = computed(
   () => running.value && execution.value.taskId === task.value?.id,
@@ -388,7 +371,6 @@ async function openCreate() {
   nameInput.value?.select();
 }
 try {
-  mapHintDisabled = localStorage.getItem(mapHintPreferenceKey) === "true";
   const raw = localStorage.getItem(storageKey);
   if (raw) tasks.value = parseTasks(raw);
 } catch (error) {
@@ -614,10 +596,6 @@ function pickMap() {
   mapAdding.value = true;
   picking.value = true;
   emit("picking", true);
-  if (!mapHintDisabled && !mapHintShown) {
-    mapHintShown = true;
-    message.value = mapHint;
-  }
 }
 function updatePose() {
   if (!draft.value || !validTaskPose(draft.value)) return;
@@ -893,7 +871,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
         <header>
           <Transition name="task-fade"
             ><strong v-if="!collapsed"
-              >导航任务 <small>{{ tasks.length }}</small></strong
+              >导航任务 <small>{{ tasks.length }}</small><HelpHint label="导航任务" text="新建任务后，添加机器狗当前位置或地图点位。" /></strong
             ></Transition
           ><Transition name="task-fade"
             ><button v-if="!collapsed" @click="openCreate">
@@ -916,7 +894,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
           ><div v-show="!collapsed" class="task-sidebar-content">
             <TransitionGroup name="task-fade" tag="div" class="task-list">
               <p key="empty" v-if="!tasks.length" class="task-empty">
-                还没有导航任务<br />新建任务后，添加机器狗当前位置或地图点位。
+                还没有导航任务
               </p>
               <button
                 v-for="item in tasks"
@@ -926,7 +904,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                 @click="selectTask(item.id)"
               >
                 <MapPin :size="20" /><span
-                  ><strong>{{ item.name }} <small class="task-planner-badge">{{ item.planner === 'pct' ? 'PCT 3D' : item.planner === 'nav2' ? 'Nav2' : '旧任务' }}</small></strong
+                  ><strong class="task-card-title"><span>{{ item.name }}</span><small class="task-planner-badge">{{ item.planner === 'pct' ? 'PCT 3D' : item.planner === 'nav2' ? 'Nav2' : '旧任务' }}</small></strong
                   ><small
                     >{{ item.points.length }} 个点 ·
                     {{ taskDistance(item).toFixed(1) }} m</small
@@ -937,8 +915,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
               </button>
             </TransitionGroup>
             <section v-if="singleMode && singleTarget?.heightNeedsReview && protocol === 'pct'" class="task-single-height-review">
-              <strong>单点目标高度待核对</strong>
-              <small>未从 PCT 地表查到高度，请填写 map 下真实地面 Z 后确认。</small>
+              <strong>单点目标高度待核对<HelpHint label="单点目标高度" text="未从 PCT 地表查到高度，请填写 map 下真实地面 Z 后确认。" /></strong>
               <label>地面 Z (m)<input v-model.number="singleTarget.z" class="text-field" type="number" step="0.01" /></label>
               <button type="button" :disabled="!validTaskPose(singleTarget)" @click="confirmSingleHeight">确认此点高度</button>
             </section>
@@ -988,8 +965,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
               :disabled="running" @click="emit('protocolChange', 'pct')">PCT 3D</button>
           </div>
           <template v-if="protocol === 'pct'">
-            <small class="task-protocol-note">PCT 使用 map 下的目标 XYZ；地面与选层由导航端判断。{{ pctHeightSource || '机高参数未读取。' }}</small>
-            <small v-if="!pctMapLoaded" class="task-protocol-note">地图打点需要先到平台设置 → 离线地图加载 PCT pickle，目标 Z 自动向下吸附地面；机器狗 body 位姿取点仍可使用。</small>
+            <span class="task-protocol-note">目标高度<HelpHint label="PCT 目标高度" :text="'PCT 使用 map 下的目标 XYZ，地面与选层由导航端判断。' + (pctHeightSource || '机高参数未读取。') + (!pctMapLoaded ? '地图打点需先在平台设置的离线地图中加载 PCT pickle，目标 Z 向下吸附地面。机器狗 body 位姿仍可直接取点。' : '')" /></span>
           </template>
           </div></div>
         </div>
@@ -1197,7 +1173,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
           </section>
           <Transition name="task-fade"
             ><p v-if="!compatible" class="task-warning">
-              当前场景为 {{ frame }}，请切换至 {{ task.frame }} 后编辑点位。
+              坐标系不匹配<HelpHint label="坐标系不匹配" :text="`当前场景为 ${frame}，请切换至 ${task.frame} 后编辑点位。`" />
             </p></Transition
           >
           <section
@@ -1207,7 +1183,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
           >
             <div class="task-section-heading">
               <h3>
-                任务点列表
+                任务点列表<HelpHint label="任务点列表" text="添加第一个任务点即可编排路线。连线表示顺序，非规划路径。" />
                 <span class="task-count">{{ task.points.length }}</span>
               </h3>
               <button :disabled="!compatible || locked" @click="beginAddPoint">
@@ -1216,7 +1192,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
             </div>
             <Transition name="task-fade"
               ><p v-if="!task.points.length && !draft" class="task-empty">
-                添加第一个任务点，开始编排路线。
+                暂无任务点
               </p></Transition
             >
             <TransitionGroup name="task-fade" tag="div" class="task-points">
@@ -1304,7 +1280,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
               v-if="choosingPoint || mapAdding"
               class="task-source-picker"
             >
-              <h3>{{ mapAdding ? "地图连续打点" : "选择取点方式" }}</h3>
+              <h3>{{ mapAdding ? "地图连续打点" : "选择取点方式" }}<HelpHint label="地图打点" :text="mapHint" /></h3>
               <Transition name="task-fade" mode="out-in"
                 ><div v-if="choosingPoint" key="choose" class="task-actions">
                   <button @click="useRobot">
@@ -1316,8 +1292,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                   <button @click="cancelEdit">取消</button>
                 </div>
                 <div v-else key="map" class="task-source-active">
-                  <small>点击地图新增点位，选中点位可直接调整。</small
-                  ><button @click="cancelEdit">完成打点</button>
+                  <button @click="cancelEdit">完成打点</button>
                 </div></Transition
               >
             </section></Transition
@@ -1330,7 +1305,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                     task.points.some((point) => point.id === draft?.id)
                       ? "编辑点位"
                       : "添加点位"
-                  }}
+                  }}<HelpHint label="点位坐标" :text="(picking ? mapHint : '坐标单位 m；roll、pitch、yaw 使用 XYZ 欧拉角，单位 rad。') + poseHelperHint" />
                 </h3>
                 <div v-if="draftIndex >= 0" class="task-order-actions">
                   <span>第 {{ draftIndex + 1 }} 点</span
@@ -1358,13 +1333,6 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                   maxlength="80"
                   @change="persistMapDraft"
               /></label>
-              <p>
-                {{
-                  picking
-                    ? "在地图上拖动设置朝向，松开后调整。"
-                    : "坐标单位 m；roll、pitch、yaw 使用 XYZ 欧拉角，单位 rad。"
-                }}
-              </p>
               <div class="task-coordinates">
                 <label
                   v-for="key in [
@@ -1386,7 +1354,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                 /></label>
               </div>
               <div v-if="protocol === 'pct'" class="task-point-action" aria-label="PCT 高度参考">
-                <h4>目标高度参考</h4>
+                <h4>目标高度参考<HelpHint label="目标高度参考" :text="'两种 Z 都是 map 坐标系的绝对高度。地图打点从点击位置沿 −Z 查找 pickle 最近地面；机器狗 body 位姿点使用机体中心 Z。导航端只对地面目标加一次机高。' + (draft.heightNeedsReview ? '此点未取得可靠地面高度或由路线插值生成；请核对 Z 和参考后确认。' : '')" /></h4>
                 <div class="task-action-preset">
                   <span>Z 对应</span>
                   <PlatformSelect
@@ -1396,14 +1364,13 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                     @update:model-value="draft.heightReference = $event as 'ground' | 'body'; draft.heightNeedsReview = true; persistMapDraft()"
                   />
                 </div>
-                <p>两种 Z 都是 map 坐标系的绝对高度。地图打点从点击位置沿 −Z 查找 pickle 最近地面；机器狗 body 位姿点使用机体中心 Z。导航端只对地面目标加一次机高。</p>
                 <div v-if="draft.heightNeedsReview" class="task-actions">
-                  <small>此点未取得可靠地面高度或由路线插值生成；请核对 Z 和参考后确认。</small>
+                  <small>高度待核对</small>
                   <button type="button" :disabled="!draft.heightReference || !validTaskPose(draft)" @click="confirmPctHeight">确认此点高度</button>
                 </div>
               </div>
               <section class="task-point-action" aria-label="到点后动作">
-                <h4>到点后动作</h4>
+                <h4>到点后动作<HelpHint label="到点后动作" text="远端命令退出码为 0 后开始等待；命令未结束或失败时不会前往下一点。" /></h4>
                 <div class="task-action-preset">
                   <span>套用已有指令</span>
                   <PlatformSelect
@@ -1436,9 +1403,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                     @change="persistMapDraft"
                   />
                 </label>
-                <p>远端命令退出码为 0 后开始等待；命令未结束或失败时不会前往下一点。</p>
               </section>
-              <p v-if="hasPose && !picking">{{ poseHelperHint }}</p>
               <div v-if="!mapAdding" class="task-actions task-editor-actions">
                 <button
                   class="primary-btn"
@@ -1451,8 +1416,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
             </section></Transition
           >
           <footer class="task-details-footer">
-            <small>连线表示顺序，非规划路径</small
-            ><button
+            <button
               :disabled="locked"
               title="删除任务"
               aria-label="删除任务"
@@ -1481,15 +1445,8 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
                   ]
             }}</span
           >
-          <small>{{
-            recoveryMessage || (navigationStatus.ready
-              ? "状态实时更新"
-              : running &&
-                  navigationStatus.contextFresh &&
-                  navigationStatus.localizationFresh
-                ? execution.message
-                : navigationStatus.message)
-          }}</small>
+          <HelpHint v-if="recoveryMessage || navigationStatus.message" label="导航连接"
+            :text="recoveryMessage || navigationStatus.message" />
         </div></Transition
       >
       <div class="platform-toolbelt glass task-controls">
@@ -1553,21 +1510,14 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
               :value="execution.completed"
               :max="execution.total"
             ></progress
-            ><small>{{ execution.message }}</small></template
+            ><LogOutput v-if="executionLog" class="progress-log-compact" label="任务执行日志" :text="executionLog" follow /></template
           >
         </section></Transition
       >
       <Transition name="task-fade"
         ><p v-if="message" class="glass task-message" role="status">
           {{ message
-          }}<button
-            v-if="message === mapHint"
-            data-dismiss-map-hint
-            @click="disableMapHint"
-          >
-            不再提示
-          </button>
-          <button v-else aria-label="关闭提示" @click="message = ''">
+          }}<button aria-label="关闭提示" @click="message = ''">
             <X :size="13" />
           </button></p
       ></Transition></div
@@ -1575,6 +1525,10 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
 </template>
 
 <style scoped>
+.navigation-task-ui {
+  --task-panel-inset: 14px;
+  --task-heading-height: 32px;
+}
 .task-connection {
   position: absolute;
   left: 50%;
@@ -1610,7 +1564,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
 .task-sidebar {
   transition:
     width 180ms ease,
-    padding 180ms ease;
+    padding 180ms ease, opacity var(--panel-duration) ease, visibility var(--panel-duration);
 }
 .task-fade-enter-active,
 .task-fade-leave-active {
@@ -1699,7 +1653,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
 .task-sidebar {
   position: absolute;
   z-index: 12;
-  padding: 14px;
+  padding: var(--task-panel-inset);
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -1707,8 +1661,8 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   overflow: auto;
 }
 .task-sidebar {
-  left: 16px;
-  top: 160px;
+  left: var(--workspace-edge);
+  top: var(--workspace-panel-top);
   width: 285px;
   bottom: 85px;
 }
@@ -1717,6 +1671,9 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   bottom: auto;
   padding: 6px;
 }
+.task-sidebar:not(.collapsed) header,
+.task-details > header,
+.task-protocol-toggle { min-height: var(--task-heading-height); }
 .task-sidebar header {
   display: flex;
   align-items: center;
@@ -1724,7 +1681,15 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   gap: 8px;
 }
 .task-sidebar header strong {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex: 1;
+  white-space: nowrap;
+}
+.task-sidebar header > button {
+  padding-inline: 8px;
+  white-space: nowrap;
 }
 .task-list {
   flex: 1;
@@ -1739,17 +1704,17 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   padding: 14px 10px;
   margin-bottom: 8px;
 }
-.task-card span {
+.task-card > span {
   flex: 1;
   min-width: 0;
 }
-.task-card strong,
-.task-card small {
+.task-card-title > span,
+.task-card > span > small {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.task-card small {
+.task-card > span > small {
   margin-top: 5px;
   font-size: 10px;
   color: #777;
@@ -1770,7 +1735,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   gap: 10px;
   padding: 12px;
 }
-.task-sidebar.protocol-replaced { visibility: hidden; pointer-events: none; }
+.task-sidebar.protocol-replaced { opacity: 0; visibility: hidden; pointer-events: none; }
 .task-sidebar.protocol-compact header { flex-wrap: wrap; }
 .task-sidebar.protocol-compact header strong { white-space: nowrap; min-width: 62px; }
 .task-protocol-launcher {
@@ -1789,7 +1754,7 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 4px;
+  padding: var(--task-panel-inset);
   border-radius: 14px;
   box-shadow: 0 10px 30px rgba(54, 49, 39, .12);
 }
@@ -1827,24 +1792,26 @@ defineExpose({ receivePose, placeMapPoint, editPoint, insertRoutePoint,
   display: flex;
   justify-content: space-between;
   width: 100%;
-  min-height: 34px;
-  padding: 5px 7px;
+  padding: 0;
   border: 0;
   background: transparent;
   font-size: 11px;
   text-align: left;
 }
-.task-protocol-toggle strong { white-space: nowrap; }
+.task-protocol-toggle strong { font-size: 13px; white-space: nowrap; }
 .task-protocol-toggle span { color: #78786e; font-size: 10px; }
 .task-protocol-toggle svg { flex-shrink: 0; transition: transform 180ms ease; }
 .task-protocol-toggle svg.expanded { transform: rotate(180deg); }
-.task-protocol-body { display: grid; gap: 8px; padding: 5px 6px 8px; }
+.task-protocol-body { display: grid; gap: 8px; padding-top: 8px; }
 .task-protocol-options { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px; border-radius: 11px; background: rgba(115,112,99,.1); }
 .task-protocol-options button { border: 0; border-radius: 9px; min-height: 30px; background: transparent; color: #57574f; }
 .task-protocol-options button.active { background: rgba(255,255,255,.78); color: #343c34; box-shadow: 0 2px 8px rgba(64,58,43,.08); }
 .task-protocol-options button:disabled { opacity: .55; cursor: not-allowed; }
 .task-protocol-note { color: #777870; font-size: 10px; line-height: 1.45; }
-.task-planner-badge { display: inline-flex; vertical-align: middle; margin-left: 5px; padding: 2px 5px; border-radius: 6px; background: rgba(117,139,113,.12); color: #667b64; font-size: 9px; font-weight: 500; white-space: nowrap; }
+.task-card-title { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.task-card-title > span { min-width: 0; white-space: nowrap; }
+.task-card > svg, .task-planner-badge { flex-shrink: 0; }
+.task-planner-badge { display: inline-flex; padding: 2px 5px; border-radius: 6px; background: rgba(117,139,113,.12); color: #667b64; font-size: 9px; font-weight: 500; white-space: nowrap; }
 .task-actions {
   display: flex;
   gap: 6px;
@@ -1923,12 +1890,10 @@ button:disabled {
 }
 @media (max-width: 650px) {
   .task-sidebar {
-    top: 145px;
     width: 210px;
   }
   .task-details {
-    top: 145px;
-    right: 10px;
+    right: var(--workspace-edge);
     width: calc(100% - 65px);
     z-index: 14;
   }
@@ -2100,13 +2065,13 @@ button:disabled {
 .task-details {
   position: absolute;
   z-index: 12;
-  right: 16px;
-  top: 90px;
+  right: var(--workspace-edge);
+  top: var(--workspace-panel-top);
   width: 310px;
   bottom: auto;
-  max-height: calc(100% - 240px);
+  max-height: calc(100% - var(--workspace-panel-top) - 86px);
   overflow: auto;
-  padding: 12px;
+  padding: var(--task-panel-inset);
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -2388,19 +2353,16 @@ button:disabled {
   border-top: 1px solid var(--panel-line);
   padding-top: 8px;
 }
-.task-details-footer small {
-  font-size: 9px;
-  color: #83877c;
-}
+.task-details-footer > button { margin-inline-start: auto; }
 .task-details .task-warning {
   font-size: 10.5px;
   line-height: 1.6;
 }
-@media (max-width: 650px) {
+@media (max-width: 700px) {
   .task-details {
-    top: 145px;
-    right: 10px;
-    width: min(310px, calc(100% - 65px));
+    left: var(--workspace-edge);
+    right: auto;
+    width: min(310px, calc(100% - 2 * var(--workspace-edge) - 52px));
     max-height: calc(100% - 295px);
     z-index: 14;
   }

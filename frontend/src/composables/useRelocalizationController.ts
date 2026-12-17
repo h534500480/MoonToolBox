@@ -103,7 +103,7 @@ export function useRelocalizationController(
   const demo = ref(true);
   const candidatesLoaded = ref(false);
   let demoCloud: THREE.Object3D | null = null;
-  const sceneMessage = ref("等待加载 PCD 地图和候选点。");
+  const sceneMessage = ref("");
   const interactionMode = ref<"select" | "box" | "add">("select");
   const candidates = ref<CandidatePoint[]>([]);
   const deletedCandidates = ref<CandidatePoint[]>([]);

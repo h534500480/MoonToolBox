@@ -1,5 +1,8 @@
 <!-- 功能说明：只管理离线栅格文件与画笔状态，三维主视图负责显示和坐标拾取。 -->
 <script setup lang="ts">
+import LogOutput from "./LogOutput.vue";
+import { useProgressLog } from "../composables/useProgressLog";
+import HelpHint from "./HelpHint.vue";
 import { computed, ref, shallowRef, watch } from 'vue';
 import {
   decodeMapYaml, decodePgm, encodeRasterPgm, encodeRasterYaml,
@@ -16,7 +19,8 @@ const documentMap = shallowRef<RasterDocument | null>(null);
 const sourceName = ref('');
 const selectedPgmName = ref('');
 const selectedYamlName = ref('');
-const status = ref('请选择同一张地图的 PGM 与 YAML。');
+const status = ref('');
+const progressLog = useProgressLog(() => status.value);
 const importing = ref(false);
 const brush = ref<RasterClass>('occupied');
 const radius = ref(2);
@@ -50,6 +54,7 @@ async function importPair() {
   selectedYamlName.value = yaml?.name ?? '';
   if (!pgm || !yaml) return;
   importing.value = true;
+  status.value = '正在读取 PGM 与 YAML…';
   try {
     const [bytes, yamlText] = await Promise.all([pgm.arrayBuffer(), yaml.text()]);
     const raster = decodePgm(new Uint8Array(bytes));
@@ -180,7 +185,6 @@ defineExpose({ paintCell, endStroke });
 
 <template>
   <div class="raster-editor">
-    <p>导入离线三态 PGM/YAML，直接在三维主视图涂绘；不覆盖原地图、不发布 /map。</p>
     <div class="raster-file-list" aria-label="离线地图文件">
       <input ref="pgmInput" type="file" accept=".pgm" hidden @change="importPair" />
       <input ref="yamlInput" type="file" accept=".yaml,.yml" hidden @change="importPair" />
@@ -197,7 +201,7 @@ defineExpose({ paintCell, endStroke });
     </div>
     <template v-if="documentMap">
       <div class="raster-summary"><span>{{ metadataSummary }}</span></div>
-      <details open><summary>主视图画笔</summary>
+      <details open><summary>主视图画笔<HelpHint label="主视图画笔" text="浏览相机时可旋转、平移、缩放；绘制模式下左键或单指在地图上涂绘。YAML origin 第三个值是偏航角。空闲画笔会把未知格标为可通行，仅对现场确认过的区域使用。PGM 不包含坡度、坑洞或承重信息。" /></summary>
         <label>操作模式<PlatformSelect :model-value="editing" label="栅格操作模式" :options="[
           { value: false, label: '浏览相机' }, { value: true, label: '绘制栅格' },
         ]" @update:model-value="setEditing(Boolean($event))" /></label>
@@ -205,7 +209,6 @@ defineExpose({ paintCell, endStroke });
           { value: 'occupied', label: '障碍' }, { value: 'free', label: '空闲' }, { value: 'unknown', label: '未知' },
         ]" /></label>
         <label>画笔半径（格）<input v-model.number="radius" type="number" min="1" max="30" /></label>
-        <p>浏览相机时可旋转、平移、缩放；绘制模式下左键或单指在地图上涂绘。YAML origin 第三个值是偏航角。</p>
       </details>
       <details open><summary>版本与导出</summary>
         <div class="raster-toolbar">
@@ -213,9 +216,8 @@ defineExpose({ paintCell, endStroke });
           <button @click="exportPair">导出 PGM + YAML</button><button @click="clearMap">清除副本</button>
         </div>
       </details>
-      <p>空闲画笔会把未知格标为可通行。仅对现场确认过的区域使用；PGM 不包含坡度、坑洞或承重信息。</p>
     </template>
-    <p role="status">{{ importing ? '正在读取地图…' : status }}</p>
+    <LogOutput v-if="progressLog" label="栅格编辑日志" :text="progressLog" follow />
   </div>
 </template>
 

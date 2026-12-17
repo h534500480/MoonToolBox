@@ -47,7 +47,7 @@ function toggle() {
     >
       <span>{{ selected?.label || "请选择" }}</span><ChevronDown :size="13" />
     </button>
-    <Teleport to="body"><div v-if="opened" ref="menu" class="platform-select-menu" role="listbox" :aria-label="label" :style="menuStyle" @keydown.esc="opened = false">
+    <Teleport to="body"><Transition name="panel"><div v-if="opened" ref="menu" class="platform-select-menu" role="listbox" :aria-label="label" :style="menuStyle" @keydown.esc="opened = false">
       <button
         v-for="option in options"
         :key="String(option.value)"
@@ -57,7 +57,7 @@ function toggle() {
         :disabled="option.disabled"
         @click="choose(option.value)"
       >{{ option.label }}</button>
-    </div></Teleport>
+    </div></Transition></Teleport>
   </div>
 </template>
 <style scoped>

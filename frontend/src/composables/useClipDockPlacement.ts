@@ -18,15 +18,16 @@ export function placeClipDock(
   sidebar: { right: number } | null,
   toolWidth: number,
   widgetWidth: number,
+  edge = EDGE,
 ): ClipDockPlacement {
   const dockAt = (right: number, overlay: boolean) => ({
     toolsRight: right, widgetRight: right + toolWidth + GAP, overlay,
   });
-  if (!detail) return dockAt(EDGE, false);
+  if (!detail) return dockAt(edge, false);
   const right = area.right - detail.left + DETAIL_GAP;
-  const widgetLeft = area.right - right - toolWidth - GAP - widgetWidth;
-  const safeLeft = Math.max(area.left + EDGE, (sidebar?.right ?? area.left) + 10);
-  return widgetLeft >= safeLeft ? dockAt(right, false) : dockAt(EDGE, true);
+  const widgetLeft = area.right - right - toolWidth - (widgetWidth ? GAP + widgetWidth : 0);
+  const safeLeft = Math.max(area.left + edge, (sidebar?.right ?? area.left) + 10);
+  return widgetLeft >= safeLeft ? dockAt(right, false) : dockAt(edge, true);
 }
 
 export function useClipDockPlacement(
@@ -34,7 +35,8 @@ export function useClipDockPlacement(
   mode: Ref<string>,
   activeTool: Ref<string | null>,
 ) {
-  const placement = ref<ClipDockPlacement>({ toolsRight: EDGE, widgetRight: EDGE + 50, overlay: false });
+  const initial = { toolsRight: EDGE, widgetRight: EDGE + 50, overlay: false, plannerRightInset: EDGE + 50 };
+  const placement = ref(initial);
   let resizeObserver: ResizeObserver | null = null;
   let mutationObserver: MutationObserver | null = null;
   let observedDetail: HTMLElement | null = null;
@@ -44,7 +46,7 @@ export function useClipDockPlacement(
     frame = 0;
     const root = workspace.value;
     if (!root || mode.value !== "navigation") {
-      placement.value = { toolsRight: EDGE, widgetRight: EDGE + 50, overlay: false };
+      placement.value = initial;
       return;
     }
     const area = root.getBoundingClientRect();
@@ -54,8 +56,9 @@ export function useClipDockPlacement(
     const widget = root.querySelector<HTMLElement>(".nav-offline-clip-widget.navigation-clip");
     const detailRect = detail?.getBoundingClientRect();
     const sidebarRect = sidebar?.getBoundingClientRect();
-    const toolWidth = tools?.getBoundingClientRect().width || 44;
-    const widgetWidth = widget?.getBoundingClientRect().width || 192;
+    const toolWidth = tools?.offsetWidth || 44;
+    const widgetWidth = activeTool.value === "offlineClip" ? widget?.offsetWidth ?? 0 : 0;
+    const edge = Number.parseFloat(getComputedStyle(root).getPropertyValue("--workspace-edge")) || EDGE;
     if (observedDetail !== detail) {
       if (observedDetail) resizeObserver?.unobserve(observedDetail);
       observedDetail = detail;
@@ -64,13 +67,17 @@ export function useClipDockPlacement(
     if (sidebar) resizeObserver?.observe(sidebar);
     if (tools) resizeObserver?.observe(tools);
     if (widget && activeTool.value === "offlineClip") resizeObserver?.observe(widget);
-    placement.value = placeClipDock(
+    const dock = placeClipDock(
       area,
       detailRect?.width ? detailRect : null,
       sidebarRect?.width ? sidebarRect : null,
       toolWidth,
       widgetWidth,
+      edge,
     );
+    // 同行规划面板使用剩余空间，展开裁剪或详情后也能保留间隔。
+    const occupied = widgetWidth ? dock.widgetRight + widgetWidth : dock.toolsRight + toolWidth;
+    placement.value = { ...dock, plannerRightInset: Math.max(occupied, detailRect ? area.right - detailRect.left : 0) + GAP };
   }
   function schedule() { if (!frame) frame = requestAnimationFrame(measure); }
 
@@ -81,7 +88,7 @@ export function useClipDockPlacement(
     resizeObserver.observe(root);
     mutationObserver = new MutationObserver(records => {
       if (records.some(record => [...record.addedNodes, ...record.removedNodes].some(node =>
-        node instanceof Element && (node.matches(".task-details") || !!node.querySelector(".task-details"))))) schedule();
+        node instanceof Element && (node.matches(".task-details,.nav-offline-clip-widget") || !!node.querySelector(".task-details,.nav-offline-clip-widget"))))) schedule();
     });
     mutationObserver.observe(root, { childList: true, subtree: true });
     window.addEventListener("resize", schedule);

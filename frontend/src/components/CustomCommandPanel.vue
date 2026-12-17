@@ -1,5 +1,7 @@
 <!-- 功能说明：定位右侧自定义指令列表，提供搜索、执行和跟随指针的排序预览。 -->
 <script setup lang="ts">
+import LogOutput from "./LogOutput.vue";
+import HelpHint from "./HelpHint.vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { GripVertical, Pencil, Plus, TerminalSquare, Trash2, Settings2, Play, Square, ChevronDown, ChevronUp } from "@lucide/vue";
 import type { CustomCommand } from "../lib/customCommands";
@@ -140,7 +142,7 @@ onBeforeUnmount(releaseDrag);
 <template>
   <aside class="glass-panel topics-drawer custom-command-panel">
     <header class="custom-command-header">
-      <TerminalSquare :size="14" /><strong>自定义指令</strong>
+      <TerminalSquare :size="14" /><strong>自定义指令<HelpHint label="自定义指令" text="在平台设置中配置远程连接，点击新增创建指令。每条命令独立执行，关闭页面或面板会中断仍在运行的命令。" /></strong>
       <span class="glass-chip">{{ items.length }}</span>
       <button type="button" class="custom-command-settings" title="平台设置 · 远程命令连接" aria-label="平台设置 · 远程命令连接" @click="emit('settings')"><Settings2 :size="14" /></button>
       <button type="button" class="custom-command-add" @click="emit('add')"><Plus :size="14" />新增</button>
@@ -174,7 +176,7 @@ onBeforeUnmount(releaseDrag);
               <button type="button" :aria-label="`编辑 ${row.command.name}`" title="编辑" @click="emit('edit', row.command.id)"><Pencil :size="13" /></button>
               <button type="button" :aria-label="`删除 ${row.command.name}`" title="删除" @click="askRemove(row.command)"><Trash2 :size="13" /></button>
             </div>
-            <div v-if="jobs[row.command.id]?.terminalVisible" class="custom-command-terminal">
+            <Transition name="panel"><div v-if="jobs[row.command.id]?.terminalVisible" class="custom-command-terminal">
               <div class="custom-command-terminal-head">
                 <span>{{ collapsedTerminals[row.command.id] ? '终端输出已收起' : '终端输出' }}</span>
                 <button type="button" class="custom-command-terminal-toggle"
@@ -186,21 +188,21 @@ onBeforeUnmount(releaseDrag);
                   <ChevronUp v-else :size="14" />
                 </button>
               </div>
-              <div v-show="!collapsedTerminals[row.command.id]" :id="`command-terminal-body-${row.command.id}`">
-                <pre>{{ jobs[row.command.id].output || (isActive(jobs[row.command.id]) ? '等待远端输出…' : jobs[row.command.id].message) }}</pre>
+              <Transition name="panel"><div v-show="!collapsedTerminals[row.command.id]" :id="`command-terminal-body-${row.command.id}`">
+                <LogOutput :label="row.command.name + '终端输出'" :text="jobs[row.command.id].output || (isActive(jobs[row.command.id]) ? '等待远端输出…' : jobs[row.command.id].message)" follow />
                 <form v-if="jobs[row.command.id].status === 'running'" @submit.prevent="submitInput(row.command.id)">
                   <span class="custom-command-prompt" aria-hidden="true">›</span>
                   <input v-model="inputDraft[row.command.id]" type="password" autocomplete="off" aria-label="向远程终端输入内容" placeholder="输入远端提示内容，回车发送" />
                   <button type="submit">发送</button>
                 </form>
-              </div>
-            </div>
+              </div></Transition>
+            </div></Transition>
           </template>
         </div>
       </TransitionGroup>
-      <p v-if="!visibleItems.length" class="custom-command-empty">{{ items.length ? '没有匹配的指令' : '还没有自定义指令，点击右上角新增。' }}</p>
+      <p v-if="!visibleItems.length" class="custom-command-empty">{{ items.length ? '没有匹配的指令' : '暂无自定义指令' }}</p>
     </div>
-    <small class="custom-command-feedback" role="status">{{ feedback || (ready ? '每条命令独立执行；页面或面板关闭时中断仍在运行的命令。' : '请到平台设置配置远程命令连接；密码仅留在本页内存。') }}</small>
+    <small v-if="feedback || !ready" class="custom-command-feedback" role="status">{{ feedback || '远程命令连接未配置' }}</small>
     <Teleport to="body">
       <div v-if="draggedItem" class="custom-command-row custom-command-ghost"
         :style="{ left: `${ghostX}px`, top: `${ghostY}px`, width: `${ghostWidth}px` }" aria-hidden="true">
@@ -238,7 +240,7 @@ onBeforeUnmount(releaseDrag);
 .custom-command-terminal-head { min-height: 24px; display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 3px 5px 3px 8px; color: #b8c0bd; font: 9px Consolas, monospace; }
 .custom-command-terminal-toggle { width: 20px; height: 20px; display: grid; place-items: center; flex: 0 0 auto; padding: 0; border: 0; border-radius: 4px; background: transparent; color: #c8cfcb; }
 .custom-command-terminal-toggle:hover, .custom-command-terminal-toggle:focus-visible { background: #ffffff20; color: #fff; }
-.custom-command-terminal pre { max-height: 135px; overflow: auto; margin: 0; padding: 8px; color: inherit; font: 10px/1.45 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.custom-command-terminal pre { background: transparent; border: 0; max-height: 135px; overflow: auto; margin: 0; padding: 8px; color: inherit; font: 10px/1.45 Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .custom-command-terminal form { display: flex; align-items: center; gap: 5px; margin: 0 8px 7px; padding-top: 6px; border-top: 1px solid #ffffff24; }
 .custom-command-prompt { color: #8bd6a1; font: 14px Consolas, monospace; }
 .custom-command-terminal input { min-width: 0; flex: 1; padding: 4px 2px; border: 0; outline: none; background: transparent; color: #e5e9e7; font: 10px Consolas, monospace; }

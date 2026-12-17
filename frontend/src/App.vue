@@ -1,22 +1,10 @@
 <!-- 功能说明：四模块平台入口，默认直接进入 ROS 三维工作台。 -->
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { useRoute } from "vue-router";
 import { fetchTools, runTool } from "./api/client";
 import type { ToolDefinition } from "./types";
 import MobileInputOverlay from "./components/MobileInputOverlay.vue";
-const NavigationWorkspace = defineAsyncComponent(
-  () => import("./pages/NavigationWorkspace.vue"),
-);
-const MappingPage = defineAsyncComponent(
-  () => import("./pages/MappingPage.vue"),
-);
-const RelocalizationWorkspace = defineAsyncComponent(
-  () => import("./pages/RelocalizationWorkspace.vue"),
-);
-const ImuCalibrationPage = defineAsyncComponent(
-  () => import("./pages/ImuCalibrationPage.vue"),
-);
 const route = useRoute();
 const fallbackRosNavTool: ToolDefinition = {
   key: "ros_nav_test",
@@ -261,22 +249,11 @@ onMounted(load);
     <button class="primary-btn" @click="load">重新连接后端</button>
     <RouterLink to="/">返回定位与导航</RouterLink>
   </div>
-  <component
-    v-else-if="tool"
-    :is="
-      key === 'ros_nav_test'
-        ? NavigationWorkspace
-        : key === 'global_relocalization_candidates'
-          ? RelocalizationWorkspace
-          : key === 'imu_calibration'
-            ? ImuCalibrationPage
-            : MappingPage
-    "
-    :key="key"
-    :tool="tool"
-    v-bind="job"
-    @run="execute"
-    @clear-logs="job.logs.splice(0)"
-  />
+  <RouterView v-else-if="tool" v-slot="{ Component }">
+    <Transition name="page" mode="out-in" appear>
+      <component :is="Component" :key="key" :tool="tool" v-bind="job"
+        @run="execute" @clear-logs="job.logs.splice(0)" />
+    </Transition>
+  </RouterView>
   <div v-else class="startup-error">正在载入平台…</div>
 </template>

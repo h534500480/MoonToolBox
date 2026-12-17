@@ -217,7 +217,7 @@ defineExpose({ add });
           {{ selected.recording ? "停止录制" : "开始录制" }}
         </button>
       </div>
-      <pre>{{ JSON.stringify(selected.data, null, 2) }}</pre>
+      <pre class="logs" aria-label="话题消息" tabindex="0">{{ JSON.stringify(selected.data, null, 2) }}</pre>
       <svg viewBox="0 0 100 48" width="100%">
         <polyline
           :points="line(selected.history)"

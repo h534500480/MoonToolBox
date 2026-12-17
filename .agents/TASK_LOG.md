@@ -953,3 +953,29 @@
 - 范围：现有前后端及 C++ 源码、定向测试、项目地图、使用说明、视觉验收记录。本次追加任务记录，项目地图已覆盖功能变更。
 - 验证：8 个前端定向测试文件、28 个后端测试、前端类型检查与生产构建通过。
 - 限制：未重新进行现场 ROS 和机器人验证。
+
+## 2026-12-10 前端布局、提示与窗口过渡
+
+- 目标为统一工具表单与浮窗对齐，收纳静态说明与长日志，并改善面板开关和页面切换。
+- 修改页面和入口包括 `frontend/src/App.vue`、`bootstrap.ts`、`pages/{NavigationWorkspace,MappingPage,ImuCalibrationPage,RelocalizationWorkspace}.vue`。PCD 两个页面在宽屏并排参数组，IMU 按起止时间、采样与 Tau 配对排版，导航设置配对显示端口与协议，窄屏修正位姿卡与任务操作栏重叠。
+- 新增 `components/HelpHint.vue`、`components/LogOutput.vue`。调整同目录 GlassDrawer、DemoDock、CustomCommandPanel、MappingWorkspace、Nav3DViewer、NavigationTasks、PlatformSelect、RasterMapEditor、SurfaceRepairPanel，以及 styles.css、platform/mobile.css、composables/useToolbarPlacement.ts。问号支持悬停、聚焦、触屏，警告保留原位；追加日志只在读者位于末尾时跟随，持续任务使用已有进度值或运行状态。窗口保留退出过渡，并尊重系统减少动态效果偏好。
+- 同步 README 与项目地图。新增 `frontend/tests/panel-layout.test.cjs`，更新 layout-presets、mobile-interaction 回归以等待退场并操作当前建图分类。Edge 浏览器验证工具箱跨模块导航、抽屉退出、问号、日志阅读位置、减少动画及五组桌面／手机布局；导航工作流、触屏输入和工具栏避让通过。前端类型检查与生产构建通过。
+- 浏览器测试使用本机开发服务，长日志使用模拟 PCT 输出。真实设备运行中的 ROS、SSH 输出及 Android 原生 WebView 尚未验证。
+
+## 2026-12-10 收拢说明文字与进度日志
+
+- 建图接入与任务、数据源及底部待接收说明分别并入标题问号。MappingWorkspace、RasterMapEditor、SurfaceRepairPanel 与 useMapping 同步调整，导入、编辑和异常事件追加到独立滚动日志，空闲时不挂载底栏。实时点数、栅格数据和确认动作保留原位。
+- NavigationWorkspace、NavigationTasks、Nav3DViewer、NavTopicPanelList 收起打点、坐标、录制和诊断说明；地图加载、定位控制和任务执行显示进度日志。话题录制窗口按时间正序追加，后台保存顺序不变。离线地图加载浮窗关闭后可以在对应配置中回看最近一次结果。
+- MappingPage、RelocalizationWorkspace、useRelocalizationController、ImuCalibrationPage、CustomCommandPanel、PlatformLauncher 整理参数和操作提示。新增 useProgressLog，调整 LogOutput、styles.css、README 和项目地图。保留最近 160 条前端阶段记录，不修改服务端日志。
+- panel-layout.test.cjs 新增截图三处提示默认收起、悬停与键盘展开、导入起始与错误连续记录、自动跟随与回看旧记录用例。前端类型检查、生产构建、五组布局、导航与触屏回归、建图计算和 Gateway 模拟测试通过。浏览器验证采用本机开发服务和隔离数据，现场 ROS 数据及 Android 原生容器尚未验证。
+
+## 2026-12-10 工作台面板与表单对齐
+
+- 修复用户截图中全局规划比导航任务低 10 个 CSS 像素的问题。NavigationTasks.vue 按任务列表实际顶边放置规划卡，统一标题行内边距和高度，规划标签随文字宽度显示。
+- styles.css、platform/mobile.css、NavigationWorkspace.vue 统一定位、导航、建图的面板顶边与侧边距，调整桌面窄窗口的模式按钮和底部操作区。useClipDockPlacement.ts 按工具、裁剪卡与任务详情的占用空间决定规划卡能否并排。useToolbarPlacement.ts 将规划、裁剪、连接和执行状态纳入视角工具栏避让。
+- MappingWorkspace.vue 让建图面板收起后的按钮保留原位。输入、下拉框和范围参数共用控件列，成组轴参数等宽。全局重定位的标题与候选、参数面板外沿对齐。项目地图已更新公共定位规则。
+- layout-presets.test.cjs 和 panel-layout.test.cjs 检查外框与标题对齐、切换 Nav2/PCT、展开详情、收起建图、参数控件边界，以及重定位、PCD 地图/切片和 IMU 页面布局。Edge 八组视口和预设、触屏交互、导航执行与路线编辑、工具栏停靠、前端类型检查和生产构建通过。1440×900 视口下两张导航卡顶边均为 152px，标题中心均为 183px。Android 真机 WebView 尚未验证。
+
+## 2026-12-17 提交并推送前端修复
+
+- 将 12 月 10 日完成的面板对齐、标题问号、滚动日志和过渡动画随 frontend/src、frontend/tests、README.md 与 .agents 中的说明一并提交到 ROS_PLATFROM 分支。已核对项目地图和本次变更范围，验证记录见上述各项，Android 真机 WebView 尚未验证。

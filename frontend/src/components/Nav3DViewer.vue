@@ -1,5 +1,6 @@
 <!-- 功能说明：导航测试页三维主视图，负责把 ROS 常用话题渲染到统一 3D 窗口。 -->
 <script setup lang="ts">
+import HelpHint from "./HelpHint.vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { X } from "@lucide/vue";
 import * as THREE from "three";
@@ -6229,10 +6230,10 @@ onBeforeUnmount(() => {
 
     <div class="nav-viewer-stage">
       <div ref="mountRef" class="nav-viewer-canvas-host"></div>
-      <div v-if="pickWarning" class="glass nav-viewer-pick-warning" role="alert">
+      <Transition name="panel"><div v-if="pickWarning" class="glass nav-viewer-pick-warning" role="alert">
         <span><strong>无法在地图打点</strong><small>{{ pickWarning }}</small></span>
         <button type="button" aria-label="关闭选点提示" @click.stop="pickWarning = ''"><X :size="14" /></button>
-      </div>
+      </div></Transition>
       <div v-if="mappingCropActive" ref="cropOverlay" class="mapping-scene-crop"
         :aria-label="mappingCropReferenceMode ? '主视图点云参考点选取' : '主视图点云多边形裁剪区域'" @click.prevent="addCropVertex"
         @mousemove="cropCursor = cropPosition($event)" @mouseleave="cropCursor = null">
@@ -6243,13 +6244,12 @@ onBeforeUnmount(() => {
         <span v-for="([x, y], index) in cropVertices" :key="index" class="mapping-scene-crop-node"
           :class="{ 'mapping-scene-crop-first': index === 0 }" :style="{ left: `${x}%`, top: `${y}%` }"></span>
       </div>
-      <div
+      <Transition name="panel"><div v-show="offlineClipPanelVisible"
         class="nav-offline-clip-widget"
-        :class="{ disabled: !offlineClipPanelVisible, 'navigation-clip': taskEditing, 'mapping-clip': clipTarget === 'mapping' }"
+        :class="{ 'navigation-clip': taskEditing, 'mapping-clip': clipTarget === 'mapping' }"
       >
         <div class="nav-offline-clip-head">
-          <span class="nav-offline-clip-title">坐标裁剪</span>
-          <span class="nav-offline-clip-hint">{{ clipTarget === 'mapping' ? '隐藏区不参与处理，原始点保留' : '拖动轴向裁剪当前预览，不修改原始地图' }}</span>
+          <span class="nav-offline-clip-title">坐标裁剪<HelpHint label="坐标裁剪" :text="clipTarget === 'mapping' ? '隐藏区不参与处理，原始点保留' : '拖动轴向裁剪当前预览，不修改原始地图'" /></span>
         </div>
         <div class="nav-offline-clip-target">
           <span>操作对象</span>
@@ -6445,7 +6445,7 @@ onBeforeUnmount(() => {
         >
           ↻ 重置裁剪
         </button>
-      </div>
+      </div></Transition>
       <div class="nav-viewer-base-link-hud" :class="`tone-${baseLinkHudTone}`">
         <span class="nav-viewer-base-link-title">机器狗位置</span>
         <span class="nav-viewer-base-link-text">{{ baseLinkHudText }}</span>
@@ -6453,16 +6453,9 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="nav-viewer-footer">
-      <span class="nav-viewer-status">{{ sceneStatus }}</span>
-      <span
-        v-if="connectionLabel !== '已连接' || hudDisplayCount === 0"
-        class="nav-viewer-status"
-      >
-        {{ emptyStateText }}
-      </span>
-      <span v-if="interactionHintText" class="nav-viewer-status accent">{{
-        interactionHintText
-      }}</span>
+      <span class="nav-viewer-status">{{ sceneStatus }}<HelpHint
+        v-if="interactionHintText || connectionLabel !== '已连接' || hudDisplayCount === 0" label="三维视图"
+        :text="[interactionHintText, (connectionLabel !== '已连接' || hudDisplayCount === 0) && emptyStateText].filter(Boolean).join(' ')" /></span>
     </div>
   </div>
 </template>

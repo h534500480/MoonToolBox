@@ -1,5 +1,8 @@
 <!-- 功能说明：platform 全屏工作台；业务操作保留旧控制器语义并分组放入玻璃面板。 -->
 <script setup lang="ts">
+import { useProgressLog } from "../composables/useProgressLog";
+import LogOutput from "../components/LogOutput.vue";
+import HelpHint from "../components/HelpHint.vue";
 import { ref, shallowRef, computed, watch, reactive, onBeforeUnmount } from "vue";
 import { useMapping } from "../composables/useMapping";
 import { useTaskNavigation } from "../composables/useTaskNavigation";
@@ -402,11 +405,25 @@ const settingsSaveMessage = ref("");
 let pctMapLoadRevision = 0;
 const mapLoadActivity = ref<{ kind: "pct" | "pcd"; stage: string; percent: number | null;
   controller: AbortController } | null>(null);
+const mapLoadLog = useProgressLog(() => {
+  const activity = mapLoadActivity.value;
+  if (!activity) return "";
+  return activity.percent === null ? activity.stage : `${activity.stage} · ${activity.percent}%`;
+}, () => mapLoadActivity.value?.controller);
+const controlLog = useProgressLog(() => navControlMessage.value, () => navRos.value.sharedKey);
 function updateMapLoadActivity(controller: AbortController, stage: string, percent: number | null) {
   if (mapLoadActivity.value?.controller === controller)
     mapLoadActivity.value = { ...mapLoadActivity.value,
       stage: controller.signal.aborted ? "正在取消加载…" : percent !== null && percent >= 99 ? "正在解析并切换预览…" : stage,
       percent };
+}
+const lastMapLoad = ref<{ kind: "pct" | "pcd"; result: string; log: string } | null>(null);
+/** 进度浮窗关闭后，仍可在对应的离线地图配置中回看最近一次加载结果。 */
+function finishMapLoad(controller: AbortController, result: string) {
+  const activity = mapLoadActivity.value;
+  if (activity?.controller !== controller) return;
+  lastMapLoad.value = { kind: activity.kind, result, log: [mapLoadLog.value, result].filter(Boolean).join("\n") };
+  mapLoadActivity.value = null;
 }
 function cancelMapLoad() {
   const activity = mapLoadActivity.value;
@@ -423,7 +440,7 @@ async function startOfflineMapLoad() {
   try {
     await loadOfflineMapPointCloud((stage, percent) => updateMapLoadActivity(controller, stage, percent), controller.signal);
   } finally {
-    if (mapLoadActivity.value?.controller === controller) mapLoadActivity.value = null;
+    finishMapLoad(controller, offlineMapMessage.value);
   }
 }
 
@@ -464,7 +481,7 @@ async function loadPctMap() {
     }
   } finally {
     if (revision === pctMapLoadRevision) pctMapLoading.value = false;
-    if (mapLoadActivity.value?.controller === controller) mapLoadActivity.value = null;
+    finishMapLoad(controller, pctMapMessage.value);
   }
 }
 watch(pctBodyHeight, value => {
@@ -764,16 +781,16 @@ function dropTopicFromPanel(topicKey: string) {
       />
     </div>
     <Teleport to="body">
-      <div v-if="mapLoadActivity" class="glass map-load-float" :style="{ '--glass-alpha': visual.hudOpacity }" role="status" aria-live="polite">
+      <Transition name="panel"><div v-if="mapLoadActivity" class="glass map-load-float" :style="{ '--glass-alpha': visual.hudOpacity }" role="region" aria-label="地图加载进度窗口">
         <div class="map-load-float-head"><strong>{{ mapLoadActivity.kind === 'pct' ? '加载 PCT 层析缓存' : '加载离线点云' }}</strong>
           <button type="button" class="secondary-btn small" :disabled="mapLoadActivity.controller.signal.aborted || (mapLoadActivity.percent !== null && mapLoadActivity.percent >= 99)" @click="cancelMapLoad">
             {{ mapLoadActivity.controller.signal.aborted ? '取消中…' : mapLoadActivity.percent !== null && mapLoadActivity.percent >= 99 ? '完成中…' : '取消加载' }}
           </button>
         </div>
-        <small>{{ mapLoadActivity.stage }}</small>
-        <progress v-if="mapLoadActivity.percent !== null" :value="mapLoadActivity.percent" max="100"></progress>
+        <LogOutput label="地图加载日志" class="progress-log-compact" :text="mapLoadLog" follow />
+        <progress :value="mapLoadActivity.percent ?? undefined" max="100" aria-label="地图加载进度"></progress>
         <small v-if="mapLoadActivity.percent !== null">{{ mapLoadActivity.percent }}%</small>
-      </div>
+      </div></Transition>
     </Teleport>
     <div class="workspace-mode-switch glass" role="group" aria-label="工作模式">
       <button
@@ -800,6 +817,7 @@ function dropTopicFromPanel(topicKey: string) {
     </div>
     <NavigationTasks
       ref="taskPanel"
+      :planner-right-inset="clipDockPlacement.plannerRightInset"
       :active="workspaceMode === 'navigation'"
       :frame="formValues.fixed_frame || 'map'"
       :viewer="navViewerRef"
@@ -941,7 +959,7 @@ function dropTopicFromPanel(topicKey: string) {
         class="glass-panel topics-drawer"
       >
         <header>
-          <Radio :size="14" /><strong>ROS 话题</strong
+          <Radio :size="14" /><strong>ROS 话题<HelpHint label="ROS 话题" text="拖拽话题到左侧监控区。" /></strong
           ><span class="glass-chip">{{ displayedTopics.length }}</span>
         </header>
         <input
@@ -1003,9 +1021,7 @@ function dropTopicFromPanel(topicKey: string) {
             批量 3D
           </button>
         </footer>
-        <small>{{
-          platformState.demo ? "拖拽话题到左侧监控区" : rosTopicsMessage
-        }}</small>
+        <small v-if="!platformState.demo" role="status">{{ rosTopicsMessage }}</small>
       </aside>
     </Transition>
     <Transition name="popover">
@@ -1051,7 +1067,7 @@ function dropTopicFromPanel(topicKey: string) {
         </button>
       </div></Transition
     >
-    <div v-show="workspaceMode !== 'mapping'" class="glass pose-widget">
+    <Transition name="panel"><div v-show="workspaceMode !== 'mapping'" class="glass pose-widget">
       <header>
         <strong>机器人位置信息</strong
         ><span class="glass-chip">{{ formValues.fixed_frame || "map" }}</span
@@ -1067,7 +1083,7 @@ function dropTopicFromPanel(topicKey: string) {
         >
       </div>
       <pre v-else>{{ platformState.pose }}</pre>
-    </div>
+    </div></Transition>
     <GlassDrawer
       :open="!!activeDrawer"
       :title="drawerTitles[activeDrawer] || ''"
@@ -1095,12 +1111,11 @@ function dropTopicFromPanel(topicKey: string) {
         </form></template
       ><template v-if="activeDrawer === 'customCommand'">
         <form class="custom-command-form" @submit.prevent="saveCommandDraft">
-          <p class="custom-command-form-hint">输入在目标机执行的完整命令。每次点击启动独立会话；持续命令在列表内显示输出与中断按钮。</p>
           <label class="field">按钮名称<input v-model="commandDraft.name" class="text-field" maxlength="60" placeholder="例如：关闭雷达" required /></label>
           <label class="field">说明<input v-model="commandDraft.description" class="text-field" maxlength="160" placeholder="简要说明执行效果" /></label>
-          <label class="field">完整命令
-            <textarea v-model="commandDraft.command" class="text-field custom-command-payload" rows="7" spellcheck="false" maxlength="8192" placeholder="ros2 topic pub -1 /utlidar/switch std_msgs/msg/String &quot;{data: 'OFF'}&quot;" required></textarea>
-          </label>
+          <div class="field"><span><label for="custom-command-body">完整命令</label><HelpHint label="完整命令" text="输入在目标机执行的完整命令。每次点击启动独立会话；持续命令在列表内显示输出与中断按钮。" /></span>
+            <textarea id="custom-command-body" v-model="commandDraft.command" class="text-field custom-command-payload" rows="7" spellcheck="false" maxlength="8192" placeholder="ros2 topic pub -1 /utlidar/switch std_msgs/msg/String &quot;{data: 'OFF'}&quot;" required></textarea>
+          </div>
           <p v-if="commandError" class="feedback" role="alert">{{ commandError }}</p>
           <div class="custom-command-form-actions"><button type="button" @click="activeDrawer = ''">取消</button><button type="submit" class="primary-btn">保存按钮</button></div>
         </form>
@@ -1108,9 +1123,9 @@ function dropTopicFromPanel(topicKey: string) {
       ><template v-if="activeDrawer === 'settings'"
         ><div class="button-row platform-settings-save"><button type="button" class="primary-btn" @click="savePlatformSettings">保存当前页面配置</button><small>{{ settingsSaveMessage }}</small></div>
         <section class="layout-preference">
-          <label class="field"
-            ><span>分辨率 / 布局预设</span>
-            <select
+          <div class="field">
+            <span><label for="platform-layout">分辨率 / 布局预设</label><HelpHint label="布局预设" :text="`当前可用区域 ${interaction.width} × ${interaction.height}，像素比 ${interaction.pixelRatio.toFixed(2)}。预设会自动保存到本机。`" /></span>
+            <select id="platform-layout"
               class="text-field"
               aria-label="分辨率 / 布局预设"
               :value="interaction.preset"
@@ -1123,21 +1138,13 @@ function dropTopicFromPanel(topicKey: string) {
               <option value="phone">常规手机</option>
               <option value="desktop">桌面布局</option>
             </select>
-          </label>
-          <p class="feedback">
-            当前可用区域 {{ interaction.width }} × {{ interaction.height }} ·
-            像素比
-            {{
-              interaction.pixelRatio.toFixed(2)
-            }}。预设只调整界面布局，自动保存到本机。
-          </p>
+          </div>
           <p v-if="interaction.preferenceError" class="feedback" role="alert">
             {{ interaction.preferenceError }}
           </p>
         </section>
         <div class="settings-shared-host">
-          <label class="field">设备地址 / 主机名<input v-model.trim="deviceEndpoints.host" class="text-field" placeholder="10.10.15.2" spellcheck="false" /></label>
-          <p class="feedback">ROS Gateway、rosbridge 与 SSH 共用此地址，分别设置端口。</p>
+          <div class="field"><span><label for="settings-device-host">设备地址 / 主机名</label><HelpHint label="设备地址" text="ROS Gateway、rosbridge 与 SSH 共用此地址，分别设置端口。" /></span><input id="settings-device-host" v-model.trim="deviceEndpoints.host" class="text-field" placeholder="10.10.15.2" spellcheck="false" /></div>
         </div>
         <details
           :open="isDetailsOpen('settings-ros', true)"
@@ -1153,15 +1160,19 @@ function dropTopicFromPanel(topicKey: string) {
             />
           </label>
           <template v-if="navRos.provider === 'gateway'">
-            <label class="field">Gateway 管理端口<input v-model.number="deviceEndpoints.gateway.port" class="text-field" type="number" min="1" max="65535" /></label>
-            <label class="field">Gateway 管理协议<PlatformSelect :model-value="deviceEndpoints.gateway.secure" label="Gateway 管理协议" :options="[{ value: false, label: 'HTTP' }, { value: true, label: 'HTTPS' }]" @update:model-value="deviceEndpoints.gateway.secure = $event === true" /></label>
+            <div class="connection-field-pair">
+              <label class="field">Gateway 管理端口<input v-model.number="deviceEndpoints.gateway.port" class="text-field" type="number" min="1" max="65535" /></label>
+              <label class="field">Gateway 管理协议<PlatformSelect :model-value="deviceEndpoints.gateway.secure" label="Gateway 管理协议" :options="[{ value: false, label: 'HTTP' }, { value: true, label: 'HTTPS' }]" @update:model-value="deviceEndpoints.gateway.secure = $event === true" /></label>
+            </div>
             <p class="feedback">Gateway 管理地址 {{ navRos.url || '请填写设备地址和有效端口' }}</p>
             <label class="field">Gateway 访问令牌<input v-model="gatewayTokenInput" class="text-field" type="password" autocomplete="off" /></label>
             <label class="field"><span><input type="checkbox" :checked="rememberGatewayToken" @change="updateGatewayTokenPreference(($event.target as HTMLInputElement).checked)" /> 记住令牌（仅此浏览器）</span></label>
             <p v-if="gatewaySettingsError" class="feedback" role="alert">{{ gatewaySettingsError }}</p>
           </template>
-          <label class="field">rosbridge 端口<input v-model.number="deviceEndpoints.bridge.port" class="text-field" type="number" min="1" max="65535" /></label>
-          <label class="field">rosbridge 协议<PlatformSelect :model-value="deviceEndpoints.bridge.secure" label="rosbridge 协议" :options="[{ value: false, label: 'ws' }, { value: true, label: 'wss' }]" @update:model-value="deviceEndpoints.bridge.secure = $event === true" /></label>
+          <div class="connection-field-pair">
+            <label class="field">rosbridge 端口<input v-model.number="deviceEndpoints.bridge.port" class="text-field" type="number" min="1" max="65535" /></label>
+            <label class="field">rosbridge 协议<PlatformSelect :model-value="deviceEndpoints.bridge.secure" label="rosbridge 协议" :options="[{ value: false, label: 'ws' }, { value: true, label: 'wss' }]" @update:model-value="deviceEndpoints.bridge.secure = $event === true" /></label>
+          </div>
           <label class="field"
             >机器人 TF 坐标系<input
               v-model="formValues.robot_tf_frame"
@@ -1194,14 +1205,15 @@ function dropTopicFromPanel(topicKey: string) {
           :open="remoteCommandSettingsOpen || isDetailsOpen('settings-remote-command', false)"
           @toggle="onRemoteCommandSettingsToggle"
         >
-          <summary>远程命令连接</summary>
-          <p class="feedback">SSH 目标：{{ remoteCommandHost || '请先填写设备地址' }}。每个持续命令使用独立终端，断链时中断；请先通过系统 SSH 确认主机指纹。</p>
-          <label class="field">SSH 端口<input v-model.number="customCommands.settings.value.port" class="text-field" type="number" min="1" max="65535" /></label>
-          <label class="field">SSH 用户名<input v-model="customCommands.settings.value.username" class="text-field" spellcheck="false" autocomplete="username" /></label>
+          <summary>远程命令连接<HelpHint label="远程命令连接" text="每个持续命令使用独立终端，断链时中断。请通过系统 SSH 确认主机指纹。点击设置顶部保存后，SSH 密码和访问令牌会加密保存于当前浏览器；同源页面脚本仍可能读取，请仅在可信设备使用。局域网访问须使用 HTTPS/WSS。" /></summary>
+          <p class="feedback">SSH 目标：{{ remoteCommandHost || '请先填写设备地址' }}</p>
+          <div class="connection-field-pair">
+            <label class="field">SSH 端口<input v-model.number="customCommands.settings.value.port" class="text-field" type="number" min="1" max="65535" /></label>
+            <label class="field">SSH 用户名<input v-model="customCommands.settings.value.username" class="text-field" spellcheck="false" autocomplete="username" /></label>
+          </div>
           <label class="field">SSH 密码<input v-model="customCommands.settings.value.password" class="text-field" type="password" autocomplete="off" /></label>
           <label class="field">执行前加载环境（每行一条命令）<textarea v-model="customCommands.settings.value.initCommand" class="text-field custom-command-payload" rows="5" maxlength="2048" spellcheck="false" placeholder="source /opt/ros/humble/setup.bash&#10;source ~/robot_ws/install/setup.bash"></textarea></label>
           <label v-if="!remoteCommandLocalPage" class="field">局域网远程命令访问令牌<input v-model="customCommands.settings.value.accessToken" class="text-field" type="password" autocomplete="off" /></label>
-          <p class="feedback">点击设置顶部保存后，SSH 密码和访问令牌会加密保存于当前浏览器；同源页面脚本仍可能读取，请仅在可信设备使用。局域网远程命令仍须 HTTPS/WSS。</p>
         </details>
         <details
           :open="isDetailsOpen('settings-offline-map', false)"
@@ -1210,8 +1222,7 @@ function dropTopicFromPanel(topicKey: string) {
           <summary>离线地图</summary>
           <div class="nav-control-card nav-offline-map-card">
             <div class="nav-control-card-head">
-              <div class="result-title">PCT 层析缓存</div>
-              <div class="section-subtitle">仅加载可信来源的 .pickle；后端保留全量格，主视图按预算抽样显示。</div>
+              <div class="result-title">PCT 层析缓存<HelpHint label="PCT 层析缓存" text="仅加载可信来源的 .pickle；后端保留全量格，主视图按预算抽样显示。" /></div>
             </div>
             <label class="nav-display-config-item"><span class="kv-key">后端本机 .pickle 路径</span>
               <div class="field-row"><input v-model="formValues.pct_map_path" class="field-input" placeholder="复制到平台后端电脑后的路径" />
@@ -1221,9 +1232,9 @@ function dropTopicFromPanel(topicKey: string) {
               <label class="nav-display-config-item"><span class="kv-key">缓存层（索引）</span>
                 <PlatformSelect :model-value="pctMapLayer" label="PCT 缓存层" :options="[{value:'all',label:'全部层'}, ...Array.from({length: pctMap?.shape[0] || 0}, (_, index) => ({value:String(index),label:`第 ${index} 层`}))]" @update:model-value="pctMapLayer = String($event)" />
               </label>
-              <span class="nav-display-config-item"><span class="kv-key">机高来源</span><small>{{ pctHeightSource || '未读取 PCT 参数，预览暂用 0.5 m；导航目标 Z 不自动修改。' }}</small></span>
+              <span class="nav-display-config-item"><span class="kv-key">机高来源<HelpHint label="机高来源" text="未读取 PCT 参数时预览使用 0.5 m，导航目标 Z 不自动修改。" /></span><small>{{ pctHeightSource || '预览默认 0.5 m' }}</small></span>
             </div>
-            <div class="offline-map-group-label"><span class="kv-key">预览采样与占据参数</span></div>
+            <div class="offline-map-group-label"><span class="kv-key">预览采样与占据参数<HelpHint label="预览采样与占据参数" text="每类最大点数分别用于地表、可通行机体和顶面；全部层时在各层间均分。上限 100 万是浏览器预览保护，并非 pickle 读取上限；高预算可能占用数百 MiB 内存。voxel 预算仅影响占据网格和渲染；参数修改后需重新加载。" /></span></div>
             <div class="offline-map-param-grid">
               <label class="nav-display-config-item"><span class="kv-key">每类最大点数</span>
                 <input v-model.number="pctPreviewBudget.maxPoints" class="field-input" type="number" min="1000" max="1000000" step="1000" />
@@ -1232,7 +1243,6 @@ function dropTopicFromPanel(topicKey: string) {
                 <input v-model.number="pctPreviewBudget.maxVoxels" class="field-input" type="number" min="1000" max="200000" step="1000" />
               </label>
             </div>
-            <p class="feedback">每类最大点数分别用于地表、可通行机体和顶面；全部层时在各层间均分。上限 100 万是浏览器预览保护，并非 pickle 读取上限；高预算可能占用数百 MiB 内存。voxel 预算仅影响占据网格和渲染；参数修改后需重新加载。</p>
             <div class="button-row"><button type="button" class="primary-btn" :disabled="!!mapLoadActivity" @click="loadPctMap">{{ pctMapLoading ? '加载中…' : '加载层析缓存' }}</button>
               <button type="button" :disabled="!pctMap" @click="clearPctMap">清除</button></div>
             <div class="segmented-control offline-map-display-mode" role="group" aria-label="PCT 层析显示模式">
@@ -1245,7 +1255,7 @@ function dropTopicFromPanel(topicKey: string) {
               <label><input v-model="pctMapVisible.traversable" type="checkbox" @change="updatePctMapLayers" />可通行位置</label>
               <label><input v-model="pctMapVisible.ceiling" type="checkbox" @change="updatePctMapLayers" />顶面</label></div>
             <details class="pct-visual-settings">
-              <summary>预览点云外观</summary>
+              <summary>预览点云外观<HelpHint label="预览点云外观" text="默认灰色为地表、红色为高代价或净空不足、绿色为可通行机体位置、蓝色为顶面。颜色调整也会同步到抽样占据网格；点大小只影响点云模式，不修改 pickle 或导航判定。" /></summary>
               <div class="offline-map-param-grid">
                 <label class="nav-display-config-item"><span class="kv-key">点大小 m</span>
                   <input v-model.number="pctVisualSettings.pointSize" class="field-input" type="number" min="0.005" max="1" step="0.005" />
@@ -1263,17 +1273,13 @@ function dropTopicFromPanel(topicKey: string) {
                   <input v-model="pctVisualSettings.ceilingColor" class="field-input color-input" type="color" />
                 </label>
               </div>
-              <p class="feedback">默认灰色为地表、红色为高代价或净空不足、绿色为可通行机体位置、蓝色为顶面。颜色调整也会同步到抽样占据网格；点大小只影响点云模式，不修改 pickle 或导航判定。</p>
             </details>
-            <p class="feedback">{{ pctMapMessage || '尚未加载层析缓存；不影响手动打点。' }}</p>
+            <LogOutput v-if="!mapLoadActivity && lastMapLoad?.kind === 'pct' && lastMapLoad.result === pctMapMessage" label="上次 PCT 加载日志" :text="lastMapLoad.log" follow />
+            <p v-else-if="pctMapMessage && !pctMapLoading" class="feedback">{{ pctMapMessage }}</p>
           </div>
           <div class="nav-control-card nav-offline-map-card">
             <div class="nav-control-card-head">
-              <div class="result-title">离线地图点云</div>
-              <div class="section-subtitle">
-                PCD 会按体素强度下采样后加载，map.yaml/PGM
-                用于显示地图坐标范围。
-              </div>
+              <div class="result-title">离线地图点云<HelpHint label="离线地图点云" text="PCD 会按体素强度下采样后加载，map.yaml/PGM 用于显示地图坐标范围。" /></div>
             </div>
             <div class="offline-map-group-label">
               <span class="kv-key">文件来源</span>
@@ -1527,7 +1533,8 @@ function dropTopicFromPanel(topicKey: string) {
                   渲染
                 </button>
               </div>
-              <span class="nav-viewer-status offline-map-status">
+              <LogOutput v-if="!mapLoadActivity && lastMapLoad?.kind === 'pcd' && lastMapLoad.result === offlineMapMessage" label="上次点云加载日志" :text="lastMapLoad.log" follow />
+              <span v-else-if="!offlineMapLoading" class="nav-viewer-status offline-map-status">
                 {{ offlineMapMessage || "未加载离线地图点云" }}
               </span>
             </div>
@@ -1610,10 +1617,7 @@ function dropTopicFromPanel(topicKey: string) {
       <template v-if="activeDrawer === 'control'"
         ><div class="nav-control-card">
           <div class="nav-control-card-head">
-            <div class="result-title">定位控制</div>
-            <div class="section-subtitle">
-              初始化定位会先生成三维候选位姿，可绑定一帧点云微调后再确认下发。
-            </div>
+            <div class="result-title">定位控制<HelpHint label="定位控制" text="初始化定位会先生成三维候选位姿，可绑定一帧点云微调后再确认下发。" /></div>
           </div>
 
           <div class="nav-tool-group">
@@ -1638,7 +1642,7 @@ function dropTopicFromPanel(topicKey: string) {
             </div>
           </div>
           <div class="nav-tool-group">
-            <div class="nav-tool-group-title">初始位姿候选</div>
+            <div class="nav-tool-group-title">初始位姿候选<HelpHint label="初始位姿候选" :text="poseHelperHint" /></div>
             <div class="initial-pose-3d-row">
               <label class="nav-display-config-item initial-pose-topic-field">
                 <span class="kv-key">点云 Topic</span>
@@ -1662,7 +1666,7 @@ function dropTopicFromPanel(topicKey: string) {
                         !initialPoseTopicDropdownOpen
                     "
                   ></button>
-                  <div
+                  <Transition name="panel"><div
                     v-if="initialPoseTopicDropdownOpen"
                     class="initial-pose-topic-menu"
                   >
@@ -1686,7 +1690,7 @@ function dropTopicFromPanel(topicKey: string) {
                     >
                       没有匹配的点云 topic
                     </div>
-                  </div>
+                  </div></Transition>
                 </div>
               </label>
               <label class="nav-display-config-item initial-pose-size-field">
@@ -1708,7 +1712,6 @@ function dropTopicFromPanel(topicKey: string) {
               >
                 {{ initialPosePointCloudLoading ? "抓取中..." : "刷新点云帧" }}
               </button>
-              <p class="section-subtitle">{{ poseHelperHint }}</p>
               <button
                 class="primary-btn"
                 type="button"
@@ -1769,16 +1772,12 @@ function dropTopicFromPanel(topicKey: string) {
             </div>
           </div>
         </div>
-        <p class="feedback">{{ navControlMessage }}</p></template
+        <LogOutput v-if="controlLog" label="定位控制日志" :text="controlLog" follow /></template
       >
       <template v-if="activeDrawer === 'displays'"
         ><div class="section-head nav-display-section-head">
           <div>
-            <div class="result-title">三维主视图</div>
-            <div class="section-subtitle">
-              当前支持 Map / TF / Path / Pose / ObstacleZone
-              等常用显示项，交互方式按 RViz 的“添加显示项”思路组织。
-            </div>
+            <div class="result-title">三维主视图<HelpHint label="三维主视图" text="从右侧话题列表添加主视图显示项。当前支持 Map / TF / Path / Pose / ObstacleZone 等常用显示项，交互方式按 RViz 的“添加显示项”思路组织。" /></div>
           </div>
           <button
             class="secondary-btn nav-display-manage-btn"
@@ -1815,7 +1814,7 @@ function dropTopicFromPanel(topicKey: string) {
                 mainDisplayKindLabel(display.kind)
               }}</span>
               <div class="nav-display-chip-main">
-                <strong :title="display.topic">{{ display.label }}</strong>
+                <strong :title="display.topic">{{ display.label }}<HelpHint v-if="display.kind === 'obstacle_zone'" :label="display.label" :text="`绑定当前主位姿话题绘制检测圈、冷静区、危险区与忽略区，状态来自 ${display.topic}。`" /></strong>
                 <span :title="display.messageType">{{
                   compactMessageType(display.messageType)
                 }}</span>
@@ -2007,7 +2006,7 @@ function dropTopicFromPanel(topicKey: string) {
               </div>
               <div class="nav-tf-frame-filter">
                 <div class="nav-tf-frame-filter-head">
-                  <span class="kv-key">TF 节点筛选</span>
+                  <span class="kv-key">TF 节点筛选<HelpHint label="TF 节点筛选" text="连接后读取 TF 节点列表。" /></span>
                   <button
                     class="secondary-btn small"
                     type="button"
@@ -2031,21 +2030,11 @@ function dropTopicFromPanel(topicKey: string) {
                     {{ frameName }}
                   </button>
                 </div>
-                <div v-else class="section-subtitle">
-                  连接后读取 TF 节点列表。
-                </div>
               </div>
-            </div>
-            <div
-              v-else-if="display.kind === 'obstacle_zone'"
-              class="section-subtitle"
-            >
-              绑定当前主位姿话题绘制检测圈、冷静区、危险区与忽略区，状态来自
-              {{ display.topic }}。
             </div>
           </div>
           <div v-if="navMainDisplays.length === 0" class="section-empty">
-            当前没有主视图显示项，请从右侧话题列表中添加。
+            暂无主视图显示项
           </div>
         </div></template
       >
@@ -2058,10 +2047,7 @@ function dropTopicFromPanel(topicKey: string) {
           <section class="panel nav-panel-list-panel">
             <div class="section-head">
               <div>
-                <div class="result-title">完整小窗列表</div>
-                <div class="section-subtitle">
-                  这里保留更大的卡片视图，方便完整查看折线和消息内容。
-                </div>
+                <div class="result-title">完整小窗列表<HelpHint label="完整小窗列表" text="这里保留更大的卡片视图，方便完整查看折线和消息内容。" /></div>
               </div>
             </div>
 
@@ -2091,7 +2077,7 @@ function dropTopicFromPanel(topicKey: string) {
           :open="isDetailsOpen('diagnostics-latency', false)"
           @toggle="onDetailsToggle('diagnostics-latency', $event)"
         >
-          <summary>链路延迟与时间戳</summary>
+          <summary>链路延迟与时间戳<HelpHint label="链路延迟与时间戳" text="按主链路显示各话题的时间戳与年龄变化。" /></summary>
           <section class="panel nav-delay-panel">
             <div class="section-head">
               <button
@@ -2107,9 +2093,6 @@ function dropTopicFromPanel(topicKey: string) {
                   >
                   <span>链路延迟窗口</span>
                 </span>
-                <span class="section-card-meta"
-                  >按文档第一优先级主链路显示各话题时间戳与年龄变化</span
-                >
               </button>
               <div class="nav-recordings-actions">
                 <button
@@ -2132,11 +2115,7 @@ function dropTopicFromPanel(topicKey: string) {
             <div v-if="!navDelayPanelCollapsed" class="nav-delay-overview-card">
               <div class="nav-delay-overview-head">
                 <div>
-                  <div class="result-title">链路时间戳总览</div>
-                  <div class="section-subtitle">
-                    同一张图里叠加所有主链路话题的绝对时间戳，并对显示做去趋势处理，方便把话题之间的时间差拉开看清楚；录制文件会同时保留绝对时间戳与
-                    age_ms。
-                  </div>
+                  <div class="result-title">链路时间戳总览<HelpHint label="链路时间戳总览" text="同一张图里叠加所有主链路话题的绝对时间戳，并对显示做去趋势处理，方便把话题之间的时间差拉开看清楚；录制文件会同时保留绝对时间戳与 age_ms。" /></div>
                 </div>
                 <div class="nav-delay-overview-tools">
                   <div class="nav-delay-topic-editor">
@@ -2262,7 +2241,7 @@ function dropTopicFromPanel(topicKey: string) {
           :open="isDetailsOpen('diagnostics-runtime-params', false)"
           @toggle="onDetailsToggle('diagnostics-runtime-params', $event)"
         >
-          <summary>运行时参数</summary>
+          <summary>运行时参数<HelpHint label="运行时参数" text="按 Nav2 / NDT 分组显示实时参数。参数窗口按需手动刷新；已经展开过的分组和节点会在刷新后保持展开，其余默认收起。读取参数需要 rosbridge 连通且参数服务可访问。" /></summary>
           <section class="panel nav-runtime-params-panel">
             <div class="section-head">
               <button
@@ -2278,9 +2257,6 @@ function dropTopicFromPanel(topicKey: string) {
                   >
                   <span>运行时参数窗口</span>
                 </span>
-                <span class="section-card-meta"
-                  >按 Nav2 / NDT 分组展示实时参数</span
-                >
               </button>
               <div class="nav-recordings-actions">
                 <button
@@ -2295,13 +2271,10 @@ function dropTopicFromPanel(topicKey: string) {
             </div>
 
             <div
-              v-if="!navRuntimeParamsPanelCollapsed"
+              v-if="!navRuntimeParamsPanelCollapsed && rosRuntimeParamsMessage"
               class="section-subtitle nav-topic-feedback"
             >
-              {{
-                rosRuntimeParamsMessage ||
-                "参数窗口按需手动刷新；你已经展开过的分组和节点会在刷新后保持展开，其余默认收起。"
-              }}
+              {{ rosRuntimeParamsMessage }}
             </div>
 
             <div
@@ -2426,8 +2399,7 @@ function dropTopicFromPanel(topicKey: string) {
               v-else-if="!navRuntimeParamsPanelCollapsed"
               class="section-empty"
             >
-              当前还没有读取到运行时参数。请确认 rosbridge
-              连通，且机器人侧参数服务可访问。
+              暂无运行时参数
             </div>
 
             <div
@@ -2445,15 +2417,12 @@ function dropTopicFromPanel(topicKey: string) {
           :open="isDetailsOpen('diagnostics-recordings', false)"
           @toggle="onDetailsToggle('diagnostics-recordings', $event)"
         >
-          <summary>录制文件</summary>
+          <summary>录制文件<HelpHint label="录制文件" text="录制停止后会在固定目录中生成录制文本文件；若文本中包含指标数据，这里会自动生成可交互图表。选择文件即可预览文本或图片。" /></summary>
           <section class="panel nav-recordings-panel-shell">
             <div class="nav-recordings-panel">
               <div class="section-head">
                 <div>
-                  <div class="result-title">录制文件</div>
-                  <div class="section-subtitle">
-                    固定读取录制目录中的文本和图片，便于回看和整理。
-                  </div>
+                  <div class="result-title">录制文件<HelpHint label="录制文件" text="固定读取录制目录中的文本和图片，便于回看和整理。" /></div>
                 </div>
                 <div class="nav-recordings-actions">
                   <button
@@ -2478,11 +2447,8 @@ function dropTopicFromPanel(topicKey: string) {
                 </div>
               </div>
 
-              <div class="section-subtitle nav-topic-feedback">
-                {{
-                  navRecordingFilesMessage ||
-                  "录制停止后会在固定目录中生成录制文本文件；若文本中包含指标数据，这里会自动生成可交互图表。"
-                }}
+              <div v-if="navRecordingFilesMessage" class="section-subtitle nav-topic-feedback">
+                {{ navRecordingFilesMessage }}
               </div>
 
               <div class="nav-recordings-browser">
@@ -2545,7 +2511,7 @@ function dropTopicFromPanel(topicKey: string) {
                       class="nav-recordings-chart"
                     >
                       <div class="nav-recordings-chart-head">
-                        <div class="result-title">录制图表</div>
+                        <div class="result-title">录制图表<HelpHint label="录制图表" text="X 轴单位为毫秒；滚轮缩放，按住拖动可横向平移。" /></div>
                         <div class="nav-recordings-chart-actions">
                           <button
                             v-for="metric in navRecordingParsedPayload.metric_series"
@@ -2586,9 +2552,6 @@ function dropTopicFromPanel(topicKey: string) {
                             重置
                           </button>
                         </div>
-                      </div>
-                      <div class="section-subtitle">
-                        X 轴单位为毫秒；滚轮缩放，按住拖动可横向平移。
                       </div>
                       <div
                         class="nav-recordings-chart-canvas"
@@ -2664,7 +2627,7 @@ function dropTopicFromPanel(topicKey: string) {
                     </div>
                   </template>
                   <div v-else class="section-empty">
-                    选择一个录制文件后，这里会显示文本或图片预览。
+                    未选择录制文件
                   </div>
                 </div>
               </div>
@@ -2679,10 +2642,7 @@ function dropTopicFromPanel(topicKey: string) {
           <section class="panel nav-status-panel">
             <div class="section-head">
               <div>
-                <div class="result-title">主视图状态</div>
-                <div class="section-subtitle">
-                  这里同时展示数据层检测结果，便于判断机器狗当前到底暴露了什么接入方式。
-                </div>
+                <div class="result-title">主视图状态<HelpHint label="主视图状态" text="这里同时展示数据层检测结果，便于判断机器狗当前到底暴露了什么接入方式。" /></div>
               </div>
             </div>
 
@@ -2733,13 +2693,8 @@ function dropTopicFromPanel(topicKey: string) {
             </div>
 
             <div class="nav-detection-card">
-              <div class="result-title nav-detection-title">接入检测结果</div>
-              <p class="summary">
-                {{
-                  rosInspectResult?.message ||
-                  "点击“检测接入方式”后，这里会显示当前桥接能力、可用提示和 topic 检测结果。"
-                }}
-              </p>
+              <div class="result-title nav-detection-title">接入检测结果<HelpHint label="接入检测结果" :text="rosInspectResult?.detected_hints?.length ? rosInspectResult.detected_hints.join('；') : '点击检测接入方式，查看桥接能力和话题检测结果。'" /></div>
+              <p v-if="rosInspectResult?.message" class="summary">{{ rosInspectResult.message }}</p>
               <div class="nav-detection-meta">
                 <span
                   class="status-pill"
@@ -2761,14 +2716,6 @@ function dropTopicFromPanel(topicKey: string) {
                   >{{ capability }}</span
                 >
               </div>
-              <ul
-                v-if="rosInspectResult?.detected_hints?.length"
-                class="nav-hints-list"
-              >
-                <li v-for="hint in rosInspectResult.detected_hints" :key="hint">
-                  {{ hint }}
-                </li>
-              </ul>
             </div>
           </section>
         </details>
@@ -2778,7 +2725,7 @@ function dropTopicFromPanel(topicKey: string) {
         >
           <summary>运行日志</summary>
           <button @click="clearToolLogs">清空日志</button>
-          <pre class="logs">{{ mergedToolLogs.join("\n") }}</pre>
+          <LogOutput label="运行日志" :text="mergedToolLogs.join('\n') || '暂无运行日志。'" follow />
         </details></template
       >
     </GlassDrawer>
@@ -2787,9 +2734,11 @@ function dropTopicFromPanel(topicKey: string) {
 
 <style scoped>
 .custom-command-form { display: grid; gap: 2px; }
-.custom-command-form-hint { margin: 4px 0 9px; font-size: 10.5px; line-height: 1.55; color: #77736c; }
 .custom-command-payload { min-height: 116px; resize: vertical; line-height: 1.5; }
 .custom-command-form-actions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
+.connection-field-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; gap: 10px; }
+.connection-field-pair .platform-select { width: 100%; }
+.connection-field-pair :deep(.platform-select-trigger), .connection-field-pair input { min-height: 32px; }
 .settings-shared-host { padding: 10px 0 12px; border-bottom: 1px solid #ffffff80; }
 .platform-settings-save { align-items: center; justify-content: space-between; padding: 0 0 12px; border-bottom: 1px solid #ffffff80; }
 .platform-settings-save small { color: #74776c; font-size: 11px; }
@@ -2815,7 +2764,7 @@ function dropTopicFromPanel(topicKey: string) {
 }
 .workspace-mode-switch {
   position: absolute;
-  top: 24px;
+  top: var(--workspace-header-top);
   left: 50%;
   transform: translateX(-50%);
   z-index: 15;
@@ -2837,10 +2786,20 @@ function dropTopicFromPanel(topicKey: string) {
 }
 @media (max-width: 850px) {
   .workspace-mode-switch {
-    top: 90px;
+    left: auto;
+    right: calc(var(--workspace-edge) + 52px);
+    transform: none;
   }
   .workspace-mode-switch button {
     padding: 7px 22px;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 700px) {
+  .workspace-mode-switch {
+    top: 140px;
+    right: auto;
+    left: var(--workspace-edge);
   }
 }
 </style>

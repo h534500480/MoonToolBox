@@ -1,6 +1,8 @@
 # ROS 测试平台
 
-本分支 ROS_PLATFROM 以 ros-test-platform 的页面和交互为参考，使用 Vue 3、Vite、TypeScript、Three.js，保留 ros_tool 的 FastAPI/C++ 业务实现。首页直接进入三维工作台，菜单仅含 PCD 转 PGM、PCD 切片、全局重定位候选点、ROS 定位导航测试。
+本分支 ROS_PLATFROM 以 ros-test-platform 的页面和交互为参考，使用 Vue 3、Vite、TypeScript、Three.js，保留 ros_tool 的 FastAPI/C++ 业务实现。首页直接进入三维工作台，工具箱提供 PCD 转 PGM、PCD 切片、全局重定位候选点、ROS 定位导航测试和 IMU 标定。
+
+将鼠标移到标题后的问号、用 Tab 聚焦，或在触屏上轻点，即可查看参数和操作说明。建图待接收时只显示状态与计数，接收、导入或编辑产生事件后才显示日志框。日志自动跟随最新记录；向上翻阅时保留当前位置，滚回底部后恢复跟随。任务提供总量时显示完成进度，其余任务显示当前阶段或运行指示。
 
 ## 运行
 

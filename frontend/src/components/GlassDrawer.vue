@@ -11,6 +11,12 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>();
 const panel = ref<HTMLElement>();
 let previous: HTMLElement | null = null;
+/** 从非模态控制切到另一个抽屉时，在新面板完成进入后恢复面板内焦点。 */
+function focusPanel() {
+  if (props.open && panel.value && document.activeElement === document.body) {
+    panel.value.focus({ preventScroll: true });
+  }
+}
 function key(event: KeyboardEvent) {
   if (!props.open) return;
   const dialogs = document.querySelectorAll('[role="dialog"]');
@@ -45,7 +51,7 @@ watch(
     if (value) {
       previous = document.activeElement as HTMLElement;
       await nextTick();
-      panel.value?.focus();
+      panel.value?.focus({ preventScroll: true });
     } else previous?.focus();
   },
 );
@@ -54,8 +60,8 @@ onBeforeUnmount(() => document.removeEventListener("keydown", key));
 </script>
 <template>
   <Teleport to="body"
-    ><Transition name="drawer"
-      ><div v-if="open" class="drawer-layer" :class="{ persistent }">
+    ><Transition name="drawer" mode="out-in" @after-enter="focusPanel"
+      ><div v-if="open" :key="title" class="drawer-layer" :class="{ persistent }">
         <div v-if="!persistent" class="drawer-dismiss" @click="emit('close')" />
         <aside
           ref="panel"

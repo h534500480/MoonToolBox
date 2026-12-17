@@ -25,6 +25,7 @@ import {
   type FilterSpec,
   type MappingClipBounds,
 } from "../lib/mapping/model";
+import { useProgressLog } from "./useProgressLog";
 import { decodeMappingGridStatus } from "../lib/mapping/occupancyPreview";
 import { encodePgm } from "../lib/mapping/grid";
 import { decodeMappingPose, decodeMappingPath } from "../lib/mapping/messages";
@@ -46,9 +47,9 @@ export function useMapping(
   pctAccessToken: () => string = () => "",
 ) {
   const config = reactive<MappingConfig>(structuredClone(defaultMappingConfig));
-  const message = ref(
-    "配置话题后开始接收；SuperLIO 或 rosbag 回放需在 ROS 主机启动。",
-  );
+  const message = ref("");
+  const logSession = ref(0);
+  const progressLog = useProgressLog(() => message.value, () => logSession.value);
   try {
     const saved = localStorage.getItem("ros-platform.mapping.v1");
     if (saved) {
@@ -396,6 +397,7 @@ export function useMapping(
     if (starting || running.value) return;
     starting = true;
     const serial = ++startSerial;
+    message.value = "正在准备建图接收…";
     busy.value = true;
     try {
       validateMappingConfig(config);
@@ -583,6 +585,8 @@ export function useMapping(
     await finalizeArchive();
   }
   function reset() {
+    message.value = "";
+    logSession.value++;
     startSerial++;
     importSerial++;
     importAbort?.abort();
@@ -724,6 +728,7 @@ export function useMapping(
     busy.value = true;
     importing.value = true;
     const serial = ++importSerial;
+    message.value = `正在读取点云 ${file.name}…`;
     try {
       validateMappingConfig(config);
       const header = await file.slice(0, 16384).text();
@@ -794,6 +799,7 @@ export function useMapping(
     busy.value = true;
     importing.value = true;
     const serial = ++importSerial;
+    message.value = `正在读取 PCT 层析 ${file.name}…`;
     importAbort = new AbortController();
     try {
       const sample = await importMappingPct(file, offlineDisplayQuery(), pctAccessToken(),
@@ -935,6 +941,7 @@ export function useMapping(
   return {
     config,
     message,
+    progressLog,
     snapshot,
     grid,
     gridStatus,

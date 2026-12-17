@@ -1,5 +1,8 @@
 <!-- 功能说明：IMU 离线 Allan 标定页面，负责 db3 选择、topic 检查、曲线展示和导出预览。 -->
 <script setup lang="ts">
+import { useProgressLog } from "../composables/useProgressLog";
+import LogOutput from "../components/LogOutput.vue";
+import HelpHint from "../components/HelpHint.vue";
 import { computed, reactive, ref, watch } from "vue";
 import PlatformLauncher from "../components/PlatformLauncher.vue";
 import {
@@ -30,7 +33,8 @@ const inspecting = ref(false);
 const analyzing = ref(false);
 const inspectResult = ref<ImuCalibrationInspectResponse | null>(null);
 const analyzeResult = ref<ImuCalibrationAnalyzeResponse | null>(null);
-const message = ref("选择 rosbag2 db3 后先检查 topic，再运行 Allan 标定。");
+const message = ref("");
+const inspectionLog = useProgressLog(() => message.value);
 const activeGroup = ref<"gyro" | "accel">("gyro");
 
 watch(
@@ -42,7 +46,7 @@ watch(
     });
     inspectResult.value = null;
     analyzeResult.value = null;
-    message.value = tool.description;
+    message.value = "";
   },
   { immediate: true },
 );
@@ -149,6 +153,7 @@ async function inspectBag() {
     return;
   }
   inspecting.value = true;
+  message.value = "开始检查 db3 话题…";
   try {
     inspectResult.value = await inspectImuCalibrationBag(values.bag_path.trim());
     const firstTopic = inspectResult.value.topics.find((topic) => topic.supported);
@@ -168,6 +173,7 @@ async function analyzeBag() {
     return;
   }
   analyzing.value = true;
+  message.value = "开始计算 Allan 标定…";
   try {
     analyzeResult.value = await analyzeImuCalibrationBag({ ...values });
     message.value = analyzeResult.value.message;
@@ -189,13 +195,11 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
   <main class="imu-page">
     <header class="platform-topbar">
       <PlatformLauncher />
-      <button class="icon-button" type="button" aria-label="清空日志" @click="emit('clearLogs')">⌫</button>
     </header>
 
     <section class="imu-hero">
       <div>
-        <h1>IMU 标定</h1>
-        <p>读取 rosbag2 db3，离线计算 Allan deviation、噪声密度、随机游走和 bias instability。</p>
+        <h1>IMU 标定<HelpHint label="IMU 标定" text="读取 rosbag2 db3，离线计算 Allan deviation、噪声密度、随机游走和 bias instability。" /></h1>
       </div>
       <div class="imu-status glass-panel">
         <span>{{ analyzing || props.loading ? "分析中" : analyzeResult ? "已完成" : "待标定" }}</span>
@@ -205,7 +209,7 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
 
     <section class="imu-grid">
       <article class="glass-panel imu-config">
-        <div class="section-title">输入数据</div>
+        <div class="section-title"><span>输入数据<HelpHint label="输入数据" :text="tool.description" /></span></div>
         <label class="field wide">
           <span>rosbag2 db3</span>
           <div class="field-row">
@@ -213,7 +217,7 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
             <button class="secondary-btn" type="button" @click="browseBag">选择</button>
           </div>
         </label>
-        <label class="field">
+        <label class="field wide">
           <span>IMU Topic</span>
           <input v-model="values.topic" class="field-input" placeholder="/livox/imu" />
         </label>
@@ -245,12 +249,13 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
           <button class="secondary-btn" type="button" :disabled="inspecting" @click="inspectBag">{{ inspecting ? "检查中..." : "检查 DB3" }}</button>
           <button class="primary-btn" type="button" :disabled="analyzing" @click="analyzeBag">{{ analyzing ? "计算中..." : "开始标定" }}</button>
         </div>
-        <p class="hint">{{ message }}</p>
+        <progress v-if="analyzing || inspecting || loading" class="job-progress" aria-label="正在处理 IMU 数据" />
+        <LogOutput v-if="inspectionLog" class="imu-inspection-log" label="标定操作日志" :text="inspectionLog" follow />
       </article>
 
       <article class="glass-panel imu-topics">
         <div class="section-title">Topic 检查 <span>{{ supportedTopics.length }} 可用</span></div>
-        <button
+        <div class="imu-topic-list"><button
           v-for="topic in inspectResult?.topics || []"
           :key="topic.id"
           class="topic-card"
@@ -261,12 +266,13 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
           <span><strong>{{ topic.name }}</strong><small>{{ topic.type }} · {{ topic.serialization_format }}</small></span>
           <span><strong>{{ topic.message_count.toLocaleString() }}</strong><small>{{ formatNumber(topic.frequency_hz, 2) }} Hz · {{ formatDuration(topic.duration_s) }}</small></span>
         </button>
+        </div>
         <div v-if="!inspectResult" class="empty-note">尚未检查 db3。</div>
       </article>
 
       <article class="glass-panel imu-chart">
         <div class="section-title">
-          Allan Deviation
+          <span>Allan Deviation<HelpHint label="Allan 曲线" text="运行标定后显示 Allan 曲线。" /></span>
           <span class="segmented">
             <button :class="{ active: activeGroup === 'gyro' }" type="button" @click="activeGroup = 'gyro'">Gyro</button>
             <button :class="{ active: activeGroup === 'accel' }" type="button" @click="activeGroup = 'accel'">Accel</button>
@@ -278,7 +284,6 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
           <polyline v-for="series in chartSeries" :key="series.axis" :points="chartPath(series.points)" fill="none" :stroke="series.color" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
         </svg>
         <div class="legend"><span v-for="series in chartSeries" :key="series.axis"><i :style="{ backgroundColor: series.color }" />{{ series.axis.toUpperCase() }}</span></div>
-        <div v-if="!analyzeResult" class="empty-note">运行标定后显示 Allan 曲线。</div>
       </article>
 
       <article class="glass-panel imu-result">
@@ -299,7 +304,12 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
 
       <article class="glass-panel imu-export">
         <div class="section-title">导出预览</div>
-        <pre>{{ exportYaml }}</pre>
+        <pre class="logs" tabindex="0" aria-label="IMU 导出预览">{{ exportYaml }}</pre>
+      </article>
+      <article v-if="logs.length || loading || summary" class="glass-panel imu-output">
+        <div class="section-title">运行输出<button type="button" :disabled="!logs.length" @click="emit('clearLogs')">清空日志</button></div>
+        <p v-if="summary" role="status">{{ summary }}</p>
+        <LogOutput v-if="logs.length" label="IMU 运行日志" :text="logs.join('\n')" follow />
       </article>
     </section>
   </main>
@@ -445,7 +455,8 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
 
 .imu-config .section-title,
 .imu-config .actions-row,
-.imu-config .hint {
+.imu-config .job-progress,
+.imu-config .imu-inspection-log {
   grid-column: 1 / -1;
 }
 
@@ -567,13 +578,25 @@ function chooseTopic(topic: ImuCalibrationTopicInfo) {
 }
 
 .imu-export pre {
-  min-height: 220px;
+  max-height: min(16rem, 35vh);
   margin: 0;
   white-space: pre-wrap;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   color: #334;
 }
 
+.imu-page > header, .imu-hero, .imu-grid { max-width: 1200px; margin-inline: auto; }
+.imu-topic-list { max-height: min(28rem, 50vh); overflow: auto; overscroll-behavior: contain; }
+.imu-grid > article, .topic-card > span { min-width: 0; overflow-wrap: anywhere; }
+.imu-export, .imu-output { grid-column: 1 / -1; }
+.imu-output { padding: 18px; }
+.actions-row { flex-wrap: wrap; }
+@media (max-width: 560px) {
+  .imu-page { padding: 12px; }
+  .imu-hero { margin-block: 20px 14px; }
+  .imu-status { min-width: 0; }
+  .axis-row { grid-template-columns: 20px repeat(3, minmax(0, 1fr)); }
+}
 @media (max-width: 1000px) {
   .imu-config,
   .imu-chart,

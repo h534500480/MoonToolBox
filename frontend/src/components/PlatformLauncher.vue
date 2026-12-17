@@ -1,5 +1,6 @@
 <!-- 功能说明：复刻 platform 的工具启动器，支持外部点击、Escape 和键盘导航。 -->
 <script setup lang="ts">
+import HelpHint from "./HelpHint.vue";
 import { ref, onMounted, onBeforeUnmount } from "vue";
 import { useRoute } from "vue-router";
 import { Map, Layers, Crosshair, Compass, ChevronDown, Activity } from "@lucide/vue";
@@ -77,19 +78,13 @@ onBeforeUnmount(() => {
         aria-label="工具导航"
       >
         <div class="menu-title">工具箱 <span>05 TOOLS</span></div>
-        <RouterLink
-          v-for="tool in tools"
-          :key="tool.path"
-          :to="tool.path"
-          :class="{ selected: route.path === tool.path }"
-          @click="open = false"
-          ><span class="tool-icon"
-            ><component :is="tool.icon" :size="17" /></span
-          ><span
-            ><strong>{{ tool.name }}</strong
-            ><small>{{ tool.description }}</small></span
-          ></RouterLink
-        >
+        <div v-for="tool in tools" :key="tool.path" class="launcher-item" :class="{ selected: route.path === tool.path }">
+          <RouterLink :to="tool.path" @click="open = false">
+            <span class="tool-icon"><component :is="tool.icon" :size="17" /></span>
+            <strong>{{ tool.name }}</strong>
+          </RouterLink>
+          <HelpHint :label="tool.name" :text="tool.description" />
+        </div>
       </nav></Transition
     >
   </div>

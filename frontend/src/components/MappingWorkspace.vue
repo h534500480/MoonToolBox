@@ -1,5 +1,7 @@
 <!-- 功能说明：建图工作台按接入、图层、点云编辑和导航地图分类；实时任务与冻结快照分离。 -->
 <script setup lang="ts">
+import LogOutput from "./LogOutput.vue";
+import HelpHint from "./HelpHint.vue";
 import { ref, reactive, computed, watch, type UnwrapNestedRefs } from "vue";
 import {
   ChevronLeft,
@@ -48,12 +50,13 @@ const section = ref("source"),
 const pctFileInput = ref<HTMLInputElement>();
 const cropInside = ref(true);
 const sections = [
-  { id: "source", name: "接入与任务", icon: Radio },
+  { id: "source", name: "接入与任务", icon: Radio, help: "接收已运行的建图节点。录包建图时，先在 ROS 主机回放原始 LiDAR / IMU，平台接收相同输出话题。配置话题后开始接收；SuperLIO 或 rosbag 回放需在 ROS 主机启动。" },
   { id: "layers", name: "图层显示", icon: Layers },
-  { id: "edit", name: "点云处理", icon: SlidersHorizontal },
+  { id: "edit", name: "点云处理", icon: SlidersHorizontal, help: "结束接收后编辑冻结快照，先预览再应用。浏览器最多保留 8 步、后端大点云最多保留 3 步撤销。右侧坐标裁剪按 X/Y/Z 隐藏点云；隐藏点不参与处理或圈选，应用后保留原始点，重置裁剪即可重新显示。原始二维射线栅格独立保留。" },
   { id: "export", name: "导航地图", icon: Map },
-  { id: "raster", name: "栅格编辑", icon: Map },
+  { id: "raster", name: "栅格编辑", icon: Map, help: "选择同一张地图的 PGM 与 YAML，在三维主视图涂绘离线副本。编辑不覆盖原地图，也不发布 /map。" },
 ];
+const activeSection = computed(() => sections.find(item => item.id === section.value)!);
 function selectSection(id: string) {
   if (id !== section.value && props.cropActive) { cancelSurfaceSelection(); emit("crop", false, true); }
   section.value = id;
@@ -131,12 +134,12 @@ async function loadPctFile(e: Event) {
 }
 </script>
 <template>
-  <section v-show="active" class="mapping-workspace" aria-label="建图工作台">
-    <aside v-show="!collapsed" class="mapping-source-panel glass-strong">
+  <Transition name="panel"><section v-show="active" class="mapping-workspace" aria-label="建图工作台">
+    <Transition name="panel"><aside v-show="!collapsed" class="mapping-source-panel glass-strong">
       <header class="mapping-panel-header">
         <div>
           <small>建图工作台</small
-          ><strong>{{ sections.find((s) => s.id === section)?.name }}</strong>
+          ><strong>{{ activeSection.name }}<HelpHint v-if="activeSection.help" :key="activeSection.id" :label="activeSection.name" :text="activeSection.help" /></strong>
         </div>
         <button aria-label="收起建图面板" @click="collapsed = true; m.clipPanelOpen = false">
           <ChevronLeft :size="14" />
@@ -167,12 +170,8 @@ async function loadPctFile(e: Event) {
               点 · 当前显示 {{ (m.pctSession ? m.displayLoad.shown : ((m.snapshot?.renderPoints || m.snapshot?.points)?.length || 0) / 3).toLocaleString() }} 点 · {{ m.snapshot?.frames || 0 }} 帧</span
             >
           </div>
-          <p>
-            接收已运行的建图节点。录包建图时，先在 ROS 主机回放原始 LiDAR /
-            IMU，平台接收相同输出话题。
-          </p>
           <details open>
-            <summary>数据源</summary>
+            <summary>数据源<HelpHint label="数据源" text="三维 cloud_world 仍是 world 下的单帧点云，前端累计预览；独立 SuperLIO 的二维地图改由建图端发布 map 下的完整快照。其他算法可切回浏览器射线累计。中途打开可恢复建图端完整二维栅格，但三维点云只累计开始接收后的扫描。重启建图节点后必须新建任务，不能把两轮 world 直接拼接。" /></summary>
             <fieldset :disabled="locked">
               <div class="row">
                 <button @click="preset()">独立建图 SuperLIO</button
@@ -205,13 +204,9 @@ async function loadPctFile(e: Event) {
                 <label>栅格坐标系<input v-model.trim="m.config.gridFrame" /></label>
               </template>
             </fieldset>
-            <p>
-              三维 cloud_world 仍是 world 下的单帧点云，前端累计预览；独立 SuperLIO 的二维地图改由建图端发布 map 下的完整快照。其他算法可切回浏览器射线累计。
-            </p>
-            <p>中途打开可恢复建图端完整二维栅格，但三维点云只累计开始接收后的扫描。重启建图节点后必须新建任务，不能把两轮 world 直接拼接。</p>
           </details>
           <details>
-            <summary>累计与同步</summary>
+            <summary>累计与同步<HelpHint label="累计与同步" text="odom 是 IMU 参考点位姿，不依赖 child_frame_id。偏移沿用此前配置，请核对当前 LiDAR→IMU 外参；话题预设不改此值。其他算法若发布 LiDAR 位姿，应设为 0。" /></summary>
             <fieldset :disabled="locked">
               <label
                 >累计体素 m<input
@@ -246,18 +241,14 @@ async function loadPctFile(e: Event) {
                 /></label>
               </div>
             </fieldset>
-            <p>
-              odom 是 IMU 参考点位姿，不依赖 child_frame_id。偏移沿用此前配置，请核对当前 LiDAR→IMU 外参；话题预设不改此值。其他算法若发布 LiDAR 位姿，应设为 0。
-            </p>
           </details>
           <details>
-            <summary>完整点云归档</summary>
+            <summary>完整点云归档<HelpHint label="完整点云归档" text="开启后由本机后端独立订阅同一世界点云话题并顺序写盘；前端点数上限只影响实时预览，结束后从完整归档编辑。若归档连接中断会明确报警，不能视为无损录包。" /></summary>
             <label>实时原始点云独立归档<input v-model="m.archiveRealtime" type="checkbox" :disabled="locked" /></label>
-            <p>开启后由本机后端独立订阅同一世界点云话题并顺序写盘；前端点数上限只影响实时预览，结束后从完整归档编辑。若归档连接中断会明确报警，不能视为无损录包。</p>
             <p v-if="m.archiveWarning" role="alert">{{ m.archiveWarning }}</p>
           </details>
           <details>
-            <summary>导入离线点云 / PCT 层析</summary>
+            <summary>导入离线点云 / PCT 层析<HelpHint label="导入离线点云 / PCT 层析" text="PCD 由本机 C++ 解析；PCT pickle 受限反序列化并完整保留五通道栅格，图层显示降采样仅影响预览。资源不足会报错，临时会话请及时清除。移动相机不会重新加载数据。" /></summary>
             <input
               ref="fileInput"
               type="file"
@@ -278,11 +269,7 @@ async function loadPctFile(e: Event) {
             </button>
             <div v-if="m.imported || m.offlineReady" class="mapping-display-loading">
               <span>当前显示 {{ m.displayLoad.shown.toLocaleString() }} / 原始 {{ m.totalPoints.toLocaleString() }} 点</span>
-              <span>显示降采样不改变实际编辑和导出数据；移动相机不触发重新加载。</span>
             </div>
-            <p>
-              PCD 由本机 C++ 解析；PCT pickle 受限反序列化并完整保留五通道栅格，图层显示降采样仅影响预览。资源不足会报错，临时会话请及时清除。
-            </p>
           </details>
           <div class="mapping-notices">
             <template v-if="m.running">
@@ -309,7 +296,7 @@ async function loadPctFile(e: Event) {
             全图取景
           </button>
           <details open>
-            <summary>三维图层</summary>
+            <summary>三维图层<HelpHint label="三维图层" text="灰色为未知，绿色为已观测空闲，深色为障碍。大栅格只对主视图抽样，建图端保存的 PGM 保持原分辨率。切换定位/导航后恢复原有图层。" /></summary>
             <label
               ><span>累计点云</span
               ><input v-model="m.view.showCloud" type="checkbox" /></label
@@ -334,11 +321,10 @@ async function loadPctFile(e: Event) {
             /></label>
           </details>
           <details open>
-            <summary>离线点云显示</summary>
+            <summary>离线点云显示<HelpHint label="离线点云显示" text="每个体素保留一个真实原始点，仅用于主视图显示与拾取；滤波、裁剪、地表修补和导出始终处理后端完整点云。关闭后显示全部有效点，不设置最大点数。" /></summary>
             <label><span>仅显示降采样</span><input v-model="m.offlineDisplay.downsample" type="checkbox" /></label>
             <label v-if="m.offlineDisplay.downsample">显示体素尺寸 m<input v-model.number="m.offlineDisplay.voxel" type="number" min="0.001" max="100" step="0.01" /></label>
             <button v-if="m.imported || m.offlineReady" :disabled="m.busy || m.running" @click="m.applyOfflineDisplay">应用显示设置</button>
-            <p>每个体素保留一个真实原始点，仅用于主视图显示与拾取；滤波、裁剪、地表修补和导出始终处理后端完整点云。关闭后显示全部有效点，不设置最大点数。</p>
           </details>
           <details v-if="m.pctSession" open>
             <summary>PCT 分类显示</summary>
@@ -350,26 +336,19 @@ async function loadPctFile(e: Event) {
               <input v-model="m.pctVisibility[category.key]" type="checkbox" />
             </label>
           </details>
-          <p>灰色为未知，绿色为已观测空闲，深色为障碍。大栅格只对主视图抽样，建图端保存的 PGM 保持原分辨率。切换定位/导航后恢复原有图层。</p>
           <div class="mapping-summary">
             <span>轨迹点数</span><strong>{{ m.path.length / 3 }}</strong>
           </div>
         </template>
         <template v-if="section === 'edit'">
           <details v-if="m.pctSession" open>
-            <summary>PCT 处理对象</summary>
+            <summary>PCT 处理对象<HelpHint label="PCT 处理对象" text="每次按层分别处理选定类别的完整栅格，不混合不同层；其余类别保持原值。新增点落格后继承选定类别的代价语义，超出地图或撞入其他类别会拒绝预览。可通行机体由地表推导，删除该类点会将对应地表格标为不可通行。" /></summary>
             <label>类别<PlatformSelect v-model="m.pctEditCategory" label="PCT 处理类别" :disabled="m.snapshot?.preview || m.busy"
               :options="[
                 { value: 'ground', label: '普通地表' }, { value: 'blocked', label: '高代价区' },
                 { value: 'traversable', label: '可通行机体' }, { value: 'ceiling', label: '顶面' },
               ]" /></label>
-            <p>每次按层分别处理选定类别的完整栅格，不混合不同层；其余类别保持原值。新增点落格后继承选定类别的代价语义，超出地图或撞入其他类别会拒绝预览。可通行机体由地表推导，删除该类点会将对应地表格标为不可通行。</p>
           </details>
-          <p>右侧“坐标裁剪”可按 X/Y/Z 隐藏点云。隐藏点不参与后续滤波、修补或主视图圈选，确认应用后仍保留原始点；重置裁剪即可重新显示。原始二维射线栅格不受影响。</p>
-          <p>
-            结束接收后编辑冻结快照。先预览，再应用；浏览器最多保留 8 步、后端大点云最多保留 3 步撤销。原始射线栅格独立保留。
-          </p>
-          <p v-if="m.offlineReady">当前为完整点云编辑：显示降采样不影响实际滤波、裁剪和导出。SOR / 半径滤波需为完整点云建立空间索引，处理时间与内存占用可能较高。</p>
           <div class="row">
             <button
               :disabled="!editable || !m.snapshot?.undo"
@@ -384,7 +363,7 @@ async function loadPctFile(e: Event) {
             </button>
           </div>
           <details open>
-            <summary>滤波与范围裁剪</summary>
+            <summary>滤波与范围裁剪<HelpHint label="滤波与范围裁剪" text="完整点云编辑基于原始数据，显示降采样不影响滤波、裁剪和导出。SOR / 半径滤波需为完整点云建立空间索引，可能耗时并占用较多内存。" /></summary>
             <fieldset :disabled="!editable">
               <label
                 >处理方式<PlatformSelect v-model="filter.kind" label="处理方式" :disabled="!editable" :options="[
@@ -447,8 +426,7 @@ async function loadPctFile(e: Event) {
             </fieldset>
           </details>
           <details>
-            <summary>三维主视图裁剪</summary>
-            <p>按当前视角在主视图逐点圈出区域，至少三个点。点击起点闭合，或在底部点击完成选区；预览后确认。镜头后方不会误选。</p>
+            <summary>三维主视图裁剪<HelpHint label="三维主视图裁剪" text="按当前视角在主视图逐点圈出区域，至少三个点。点击起点闭合，或在底部点击完成选区；预览后确认。镜头后方不会误选。" /></summary>
             <label>裁剪方式<PlatformSelect v-model="cropInside" label="视角裁剪方式" :disabled="!editable" :options="[
               { value: true, label: '保留区域内' },
               { value: false, label: '删除区域内' },
@@ -460,7 +438,7 @@ async function loadPctFile(e: Event) {
           @select="target => emit('crop', true, true, true, target === 'reference')" />
         <template v-if="section === 'export'">
           <details open>
-            <summary>{{ m.config.gridSource === 'topic' ? '建图端权威栅格' : '浏览器射线栅格' }}</summary>
+            <summary>{{ m.config.gridSource === 'topic' ? '建图端权威栅格' : '浏览器射线栅格' }}<HelpHint label="二维栅格" :text="m.config.gridSource === 'local' ? '高度相对于固定坐标系，必须按现场地面高度调整。PGM 是二维占据证据，不负责判定台阶、坡度或悬空可通行性。' : '按建图端 OccupancyGrid 自带的宽高、分辨率和原点替换预览；此处不再配置固定 80×80 m 浏览器地图。正常停图后的权威 PGM/YAML 位于建图端会话目录。'" /></summary>
             <fieldset v-if="m.config.gridSource === 'local'" :disabled="locked">
               <label
                 >生成栅格<input v-model="m.config.grid.enabled" type="checkbox"
@@ -511,11 +489,6 @@ async function loadPctFile(e: Event) {
                   max="100"
               /></label>
             </fieldset>
-            <p v-if="m.config.gridSource === 'local'">
-              高度相对于固定坐标系，必须按现场地面高度调整。PGM
-              是二维占据证据，不负责判定台阶、坡度或悬空可通行性。
-            </p>
-            <p v-else>按建图端 OccupancyGrid 自带的宽高、分辨率和原点替换预览；此处不再配置固定 80×80 m 浏览器地图。正常停图后的权威 PGM/YAML 位于建图端会话目录。</p>
             <p v-if="m.gridStatus">{{ m.gridStatus.state }} · {{ m.gridStatus.width }}×{{ m.gridStatus.height }} 格 · 已接收 {{ m.gridStatus.accepted_scans }} 帧</p>
             <div v-if="gridCounts" class="mapping-summary">
               <span
@@ -525,7 +498,7 @@ async function loadPctFile(e: Event) {
             </div>
           </details>
           <details open>
-            <summary>地图导出</summary>
+            <summary>地图导出<HelpHint label="地图导出" :text="(m.config.gridSource === 'topic' ? '建图端地图请从会话 map.yaml 与 raster 目录取完整版本；主视图可能抽样，不可导出为权威 PGM。' : 'PGM 和同名 YAML 放在同一目录。') + 'PCD、PGM 与定位/导航须使用一致坐标原点；地图上线前检查高度带、边界、未知区和机器人尺寸。'" /></summary>
             <label>文件名<input v-model="m.outputName" /></label>
             <div class="exports">
               <button
@@ -544,25 +517,26 @@ async function loadPctFile(e: Event) {
                 {{ f.label }}
               </button>
             </div>
-            <p>
-              {{ m.config.gridSource === 'topic' ? '建图端地图请从会话 map.yaml 与 raster 目录取完整版本；主视图可能抽样，不可导出为权威 PGM。' : 'PGM 和同名 YAML 放在同一目录。' }}PCD、PGM 与定位/导航须使用一致坐标原点；地图上线前检查高度带、边界、未知区和机器人尺寸。
-            </p>
           </details>
         </template>
         <RasterMapEditor ref="rasterEditor" :active="active && section === 'raster' && !collapsed"
           v-show="section === 'raster'" @change="emit('rasterChange', $event)" />
       </div>
-      <footer role="status">{{ m.busy ? "正在计算…" : m.message }}</footer>
-    </aside>
-    <button
+      <footer v-if="m.progressLog || m.busy" class="mapping-progress">
+        <strong>建图日志</strong>
+        <progress v-if="m.busy" class="job-progress" aria-label="正在计算" />
+        <LogOutput v-if="m.progressLog" label="建图日志" :text="m.progressLog" follow />
+      </footer>
+    </aside></Transition>
+    <Transition name="panel"><button
       v-if="collapsed"
       class="mapping-reopen glass"
       aria-label="展开建图面板"
       @click="collapsed = false; m.clipPanelOpen = active && section === 'edit'"
     >
       <ChevronRight :size="15" />建图
-    </button>
-    <div v-if="!cropActive && !m.snapshot?.preview" class="mapping-control-bar glass-strong">
+    </button></Transition>
+    <Transition name="panel" mode="out-in"><div v-if="!cropActive && !m.snapshot?.preview" class="mapping-control-bar glass-strong">
       <span>{{ m.status }}</span
       ><button v-if="!m.hasSession" :disabled="m.busy" @click="m.start">
         <Play :size="14" />开始接收</button
@@ -576,7 +550,7 @@ async function loadPctFile(e: Event) {
         <RotateCcw :size="14" />新建任务
       </button>
     </div>
-    <div v-if="cropActive || m.snapshot?.preview" class="mapping-crop-confirm glass-strong">
+    <div v-else class="mapping-crop-confirm glass-strong">
       <span>{{ cropActive ? `${cropReferenceMode ? '点击实测点作为参考' : cropPointMode ? '点击可见点云选边界' : '单击画区域'} · ${cropVertices} 个点` : `预览 ${m.pctSession ? m.displayLoad.shown : Math.floor((m.snapshot?.points.length || 0) / 3)} 点` }}</span>
       <button v-if="cropActive" :disabled="cropVertices === 0" @click="emit('cropUndo')">撤销上一点</button>
       <button v-if="cropActive" :disabled="cropVertices < (cropReferenceMode ? 1 : 3)" @click="emit('cropFinish')">{{ cropReferenceMode ? '完成选点' : '完成选区' }}</button>
@@ -585,8 +559,8 @@ async function loadPctFile(e: Event) {
         <button :disabled="m.busy" @click="m.edit('apply')">确认应用</button>
         <button :disabled="m.busy" @click="m.edit('discard')">取消预览</button>
       </template>
-    </div>
-    <div
+    </div></Transition>
+    <Transition name="panel"><div
       v-if="newConfirm"
       class="mapping-confirm glass-strong"
       role="dialog"
@@ -606,8 +580,8 @@ async function loadPctFile(e: Event) {
           清空并新建
         </button>
       </div>
-    </div>
-  </section>
+    </div></Transition>
+  </section></Transition>
 </template>
 <style scoped>
 .mapping-workspace {
@@ -616,10 +590,13 @@ async function loadPctFile(e: Event) {
   z-index: 12;
   pointer-events: none;
 }
-.mapping-source-panel {
+.mapping-source-panel,
+.mapping-reopen {
   position: absolute;
-  left: 16px;
-  top: 152px;
+  left: var(--workspace-edge);
+  top: var(--workspace-panel-top);
+}
+.mapping-source-panel {
   bottom: 88px;
   width: 310px;
   display: flex;
@@ -698,9 +675,17 @@ async function loadPctFile(e: Event) {
   margin: 9px 0;
   font-size: 11px;
 }
+/* 参数行保留相同的控件列，长标签可在左列换行。 */
+.mapping-body :where(:not(.triple)) > label:has(> :is(input:not([type="checkbox"], [type="color"]), select, .range, .platform-select)) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) min(56%, 155px);
+  overflow-wrap: anywhere;
+}
+.mapping-body .platform-select,
+.mapping-body .range { width: 100%; }
 .mapping-body input:not([type="checkbox"]):not([type="color"]),
 .mapping-body select {
-  width: 155px;
+  width: 100%;
   max-width: 100%;
   min-width: 0;
   padding: 6px;
@@ -724,24 +709,19 @@ footer {
   gap: 6px;
   margin: 8px 0;
 }
-.range {
-  display: flex;
-  gap: 4px;
-  width: 155px;
-}
-.range input {
-  width: 50% !important;
-}
+.range,
 .triple {
-  display: flex;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
   gap: 5px;
 }
 .triple label {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: end;
+  justify-content: stretch;
   min-width: 0;
-}
-.triple input {
-  width: 100% !important;
 }
 .field-title {
   font-size: 10px;
@@ -757,12 +737,17 @@ footer {
 .mapping-summary strong {
   color: #5f715b;
 }
-.mapping-notices {
+.mapping-notices:not(:empty) {
+  max-height: min(10rem, 30vh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border: 1px solid #c9c3b780;
+  border-radius: 8px;
   display: grid;
   gap: 6px;
   color: #a56537;
   font-size: 11px;
-  padding: 8px 0;
 }
 .exports {
   display: grid;
@@ -789,9 +774,8 @@ footer {
   font-size: 11px;
 }
 .mapping-display-loading button { justify-self: start; }
-footer {
-  max-height: 80px;
-  overflow: auto;
+.mapping-progress .log-output { max-height: clamp(3rem, 12vh, 7rem); margin: 3px 0 0; padding: 5px 8px; }
+.mapping-progress {
   flex-shrink: 0;
   border-top: 1px solid #c9c3b780;
   padding-top: 7px;
@@ -819,9 +803,6 @@ footer {
   font-size: 11px;
 }
 .mapping-reopen {
-  position: absolute;
-  top: 155px;
-  left: 16px;
   pointer-events: auto;
   display: flex;
   gap: 5px;
@@ -846,9 +827,7 @@ footer {
 }
 @media (max-width: 850px) {
   .mapping-source-panel {
-    top: 140px;
     bottom: 88px;
-    left: 12px;
     width: min(310px, calc(100vw - 24px));
   }
   .mapping-control-bar {
@@ -856,12 +835,6 @@ footer {
     left: 12px;
     transform: none;
     max-width: calc(100vw - 24px);
-  }
-}
-@media (max-width: 700px) {
-  .mapping-source-panel,
-  .mapping-reopen {
-    top: 170px;
   }
 }
 @media (max-height: 500px) {
@@ -875,8 +848,7 @@ footer {
   .mapping-sections {
     padding-bottom: 3px;
   }
-  footer {
-    max-height: 34px;
-  }
+  .mapping-progress .log-output { max-height: 3em; }
+  .mapping-progress { padding-top: 2px; }
 }
 </style>

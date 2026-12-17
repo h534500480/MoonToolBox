@@ -55,7 +55,7 @@ const assert = require("node:assert/strict");
     await page.waitForTimeout(180);
     assert.equal(await original.inputValue(), "触屏巡检");
     await page.getByRole("button", { name: "创建任务", exact: true }).click();
-    assert.equal(await page.locator(".task-sidebar").isVisible(), false);
+    await page.locator(".task-sidebar").waitFor({ state: "hidden" });
     await page.getByRole("button", { name: "地图打点", exact: true }).click();
     await page.touchscreen.tap(420, 230);
     await page.waitForTimeout(300);

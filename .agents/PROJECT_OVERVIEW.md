@@ -4,7 +4,8 @@
 
 ## 优先入口
 
-- frontend/src/App.vue：工具定义、异步页面、分模块任务结果；main.ts：路由。
+- frontend/src/App.vue 管理工具目录、分模块任务结果与页面过渡。bootstrap.ts 注册五条工具路由，在切换前按需加载页面。
+- 标题说明统一使用 components/HelpHint.vue，提示挂到 body，支持悬停、键盘聚焦与触屏。持续追加的文本使用 components/LogOutput.vue，以有界滚动区保留阅读位置。composables/useProgressLog.ts 将任务真实阶段按时间顺序转为最近 160 条消息；建图新任务重置该窗口，原始导出历史独立保存。面板动效与减少动画偏好见 styles.css，窄屏布局见 platform/mobile.css。
 - frontend/src/pages：页面组件覆盖五个模块，`ImuCalibrationPage.vue` 负责 rosbag2 db3 IMU Allan 标定。
 - composables/useNavigationController.ts：原导航控制、初始位姿、目标下发、诊断、录制；connectionEnabled 控制显式接入。
 - ROS 接入意图：`lib/ros/connectionIntent.ts` 用 sessionStorage 保存当前标签页的主动连接/断开选择；刷新/模块返回在配置就绪后自动重新接入，不恢复任务执行。模块退出同步缓存最新显示话题；`lib/ros/liveAdapter.ts` 在 pagehide 尽力取消订阅/关闭 socket，BFCache 恢复重新接入；只有适配器负责重订阅。真实连接采用持续退避重试，手动断开/卸载停止重试，卸载后的异步回调不再创建连接。回归 `tests/ros-lifecycle.test.mjs`。
@@ -50,7 +51,7 @@ IMU 标定工具 key 为 `imu_calibration`，路由 `/tools/imu-calibration`，�
 - 2026-09-22 位姿编辑：poseVisualScale.ts 统一距离平方根缩放并封顶，编号拾取和显示优先于组合坐标轴；选点后仅列表内平滑居中。插点朝向取前后路径切线角平分线。模型/HUD/任务取狗位姿共用 resolveRobotTfPose：配置 body 无任何样本时允许 base_link 完整链降级并明确提示，自定义坐标系不降级。
 
 - 平台交互：platform/interaction.ts 集中识别 Android 原生容器、主指针触摸能力与紧凑布局，main.ts 安装；MobileInputOverlay.vue 在根层管理独立草稿和确认提交。Android MainActivity 发送 ros-window-insets，RosFilePickerPlugin 新增 readTaskText/saveTaskText。NavigationTasks 复用数据校验，桌面 HTML 拖放、触屏编号 Pointer 手柄；Viewer 触屏只对单指轻点执行选点，拖动/双指保留相机。App 工具目录加载结束仍缺失工具时显示能力不足入口，不无限等待。
-- 布局预设：平台设置提供自动、3200×1440 横屏、常规手机、桌面布局；interaction.ts 保存 ros-platform.layout-preset.v1，mobile.css 按实际 CSS 视口统一三个模式的面板安全区和滚动。预设不改变三维渲染或 ROS 会话；建图现为单个分类面板，低高度缩紧标题并保留内部滚动和独立底栏；窄屏话题抽屉打开时暂时隐藏监控面板以避免重叠。
+- 布局预设：平台设置提供自动、3200×1440 横屏、常规手机、桌面布局；interaction.ts 保存 ros-platform.layout-preset.v1，styles.css 的 --workspace-edge、--workspace-panel-top 定义场景面板的外边距与顶边，mobile.css 按实际 CSS 视口调整安全区和滚动。导航全局规划以任务列表为锚点，useClipDockPlacement 按详情与裁剪工具占用宽度确定可并排空间。预设不改变三维渲染或 ROS 会话；建图现为单个分类面板，低高度缩紧标题并保留内部滚动和独立底栏；窄屏话题抽屉打开时暂时隐藏监控面板以避免重叠。
 
 ## Windows 独立发行包
 

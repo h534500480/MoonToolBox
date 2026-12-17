@@ -1,5 +1,6 @@
 <!-- 功能说明：从主视图当前可见点云拾取真实三维参考点及边界，提交可撤销的地表修补。 -->
 <script setup lang="ts">
+import HelpHint from "./HelpHint.vue";
 import { computed, reactive, ref, watch, onUnmounted, type UnwrapNestedRefs } from "vue";
 import type { MappingController } from "../composables/useMapping";
 import type { FilterSpec, SurfaceRepairSpec } from "../lib/mapping/model";
@@ -23,6 +24,7 @@ watch(() => [corners.value, exclusions.value, method.value], () => {
 }, { deep: true });
 onUnmounted(() => { props.controller.repairDraft = null; });
 const ready = computed(() => props.controller.offlineReady && !props.controller.running && !props.controller.busy);
+const controlsLocked = computed(() => !ready.value || props.cropActive);
 const signature = computed(() => props.controller.pctSession
   ? `${props.controller.pctSession}:${props.controller.pctEditCategory}`
   : props.controller.offlineSession);
@@ -134,43 +136,38 @@ defineExpose({ acceptSelection, acceptCloudSelection, reportPointMiss, moveVerte
 
 <template>
   <details open class="surface-repair">
-    <summary>地表修补</summary>
-    <p>参考点决定“按哪一层地面拟合高度”，边界决定“补到哪里”。墙边、缺口和多层地图中，边界点不一定都属于目标地表，因此分开选。选完后点击顶点显示坐标轴，再调整范围、预览并确认应用。</p>
-    <p v-if="!controller.offlineReady">请先导入 PCD/PCT 或结束完整点云归档。浏览器抽样快照不用于地表拟合。</p>
-    <fieldset :disabled="!ready || cropActive">
-      <label>修补方式<PlatformSelect v-model="method" label="地表修补方式" :options="[
+    <summary>地表修补<HelpHint label="地表修补" text="参考点决定“按哪一层地面拟合高度”，边界决定“补到哪里”。墙边、缺口和多层地图中，边界点不一定都属于目标地表，因此分开选。选完后点击顶点显示坐标轴，再调整范围、预览并确认应用。请先导入 PCD/PCT 或结束完整点云归档。浏览器抽样快照不用于地表拟合。预览确认与撤销使用建图底栏；完成后在“导航地图”导出 PCD。青色最多显示 1 万个新增点样本。" /></summary>
+    <fieldset>
+      <label>修补方式<PlatformSelect :disabled="controlsLocked" v-model="method" label="地表修补方式" :options="[
         { value: 'fit', label: '实测平面拟合延展' }, { value: 'quad', label: '四角曲面补全' },
       ]" /></label>
-      <p>左键逐个点击可见点云，沿周向选取边界；点击起点或底部“完成选区”。选完后点击主视图青色边界顶点或红色排除区顶点，选中后拖动坐标轴：X/Y 调整平面位置，四角补全还可沿 Z 调整高度。多层场景先用坐标裁剪隐藏其他层。</p>
       <template v-if="method === 'fit'">
-        <label>参考点邻域半径（m）<input v-model.number="options.radius" type="number" min=".05" max="2" step=".05" /></label>
-        <label>拟合容差（m）<input v-model.number="options.tolerance" type="number" min=".001" max=".1" step=".001" /></label>
-        <button @click="start('reference')">{{ reference && !stale ? '重新选取参考地表点' : '选取参考地表点' }}</button>
-        <p>直接点击 1～16 个实测点；单点可拟合局部地表，坡面或较大范围建议分散多选。后端从各点三维邻域读取完整点云，至少需要 20 个邻域点、60% 平面内点；不要混选墙体或不同楼层。</p>
+        <label>参考点邻域半径（m）<input :disabled="controlsLocked" v-model.number="options.radius" type="number" min=".05" max="2" step=".05" /></label>
+        <label>拟合容差（m）<input :disabled="controlsLocked" v-model.number="options.tolerance" type="number" min=".001" max=".1" step=".001" /></label>
+        <div class="repair-help-row"><button :disabled="controlsLocked" @click="start('reference')">{{ reference && !stale ? '重新选取参考地表点' : '选取参考地表点' }}</button><HelpHint label="参考地表点" text="直接点击 1～16 个实测点；单点可拟合局部地表，坡面或较大范围建议分散多选。后端从各点三维邻域读取完整点云，至少需要 20 个邻域点、60% 平面内点；不要混选墙体或不同楼层。" /></div>
       </template>
-      <button @click="start('boundary')">{{ corners.length ? '重新选取补全边界' : '选取补全边界' }}</button>
+      <div class="repair-help-row"><button :disabled="controlsLocked" @click="start('boundary')">{{ corners.length ? '重新选取补全边界' : '选取补全边界' }}</button><HelpHint label="补全边界" text="左键逐个点击可见点云，沿周向选取边界；点击起点或底部“完成选区”。选完后点击主视图青色边界顶点或红色排除区顶点，选中后拖动坐标轴：X/Y 调整平面位置，四角补全还可沿 Z 调整高度。多层场景先用坐标裁剪隐藏其他层。" /></div>
       <div v-for="(corner, i) in corners" :key="i" class="repair-corner">
         <span>顶点 {{ i + 1 }}</span>
         <label v-for="(axis, k) in ['X', 'Y', 'Z']" :key="axis">{{ axis }}
-          <input v-model.number="corner[k]" type="number" step=".01" :disabled="method === 'fit' && k === 2" />
+          <input v-model.number="corner[k]" type="number" step=".01" :disabled="controlsLocked || method === 'fit' && k === 2" />
         </label>
       </div>
-      <button :disabled="!corners.length" @click="start('exclusion')">选取排除区（墙体／空隙）</button>
-      <div v-for="(_, i) in exclusions" :key="i">排除区 {{ i + 1 }} <button @click="exclusions.splice(i, 1)">删除</button></div>
-      <label>补点间距（m）<input v-model.number="options.spacing" type="number" min=".01" max=".5" step=".01" /></label>
-      <p>默认 3 cm，单次最多 20 万补点。边界及排除区须为凸多边形；不会补立面、删除墙体或填满楼梯下方。</p>
-      <button @click="preview">预览修补（青色补点）</button>
-      <button :disabled="!corners.length" @click="savePlan">导出修补方案 JSON</button>
-      <input ref="planFile" type="file" accept=".json" hidden @change="loadPlan" />
-      <button @click="planFile?.click()">加载修补方案 JSON</button>
+      <button :disabled="controlsLocked || !corners.length" @click="start('exclusion')">选取排除区（墙体／空隙）</button>
+      <div v-for="(_, i) in exclusions" :key="i">排除区 {{ i + 1 }} <button :disabled="controlsLocked" @click="exclusions.splice(i, 1)">删除</button></div>
+      <div><span><label for="repair-spacing">补点间距（m）</label><HelpHint label="补点间距" text="默认 3 cm，单次最多 20 万补点。边界及排除区须为凸多边形；不会补立面、删除墙体或填满楼梯下方。" /></span><input :disabled="controlsLocked" id="repair-spacing" v-model.number="options.spacing" type="number" min=".01" max=".5" step=".01" /></div>
+      <button :disabled="controlsLocked" @click="preview">预览修补（青色补点）</button>
+      <button :disabled="controlsLocked || !corners.length" @click="savePlan">导出修补方案 JSON</button>
+      <input :disabled="controlsLocked" ref="planFile" type="file" accept=".json" hidden @change="loadPlan" />
+      <button :disabled="controlsLocked" @click="planFile?.click()">加载修补方案 JSON</button>
     </fieldset>
-    <p v-if="drawing && cropActive">正在点选{{ drawing === 'reference' ? '参考地表' : drawing === 'boundary' ? '补全边界' : '排除区' }}，请点击可见点云。</p>
+    <p v-if="drawing && cropActive">正在点选{{ drawing === 'reference' ? '参考地表' : drawing === 'boundary' ? '补全边界' : '排除区' }}</p>
     <p v-if="error" role="alert">{{ error }}</p>
-    <p>预览确认与撤销使用建图底栏；完成后在“导航地图”导出 PCD。青色最多显示 1 万个新增点样本。</p>
   </details>
 </template>
 
 <style scoped>
+.repair-help-row, .surface-repair span:has(> .help-hint) { display: flex; align-items: center; gap: 4px; }
 .surface-repair p { font-size: 11px; line-height: 1.65; color: #77736c; }
 .surface-repair fieldset { display: grid; gap: 8px; min-width: 0; border: 0; padding: 0; margin: 0; }
 .surface-repair label { display: grid; gap: 4px; min-width: 0; font-size: 11px; }
